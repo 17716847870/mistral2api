@@ -2,6 +2,12 @@
   <img src="docs/banner.png" alt="Mistral Vibe Gateway" width="100%">
 </p>
 
+<h1 align="center">Mistral Vibe Gateway</h1>
+
+<p align="center">
+  把多个 Mistral Vibe Code / Studio 账号聚合为一个稳定、可观测的 OpenAI 兼容网关。
+</p>
+
 <p align="center">
   <img alt="version" src="https://img.shields.io/badge/version-1.0.0-FF3D00?style=flat-square&labelColor=17171D">
   <img alt="node" src="https://img.shields.io/badge/node-%3E%3D22.13-FF7A00?style=flat-square&labelColor=17171D">
@@ -10,80 +16,132 @@
 </p>
 
 <p align="center">
-  可独立部署到服务器的 <strong>Mistral Vibe Code</strong> OpenAI 兼容网关。<br>
-  多账号池自动轮询与故障转移 · PKCE 浏览器登录 · Vibe / Studio 双额度监控 · SQLite 用量与成本统计 · 内置 Web 控制台。
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#客户端接入">客户端接入</a> ·
+  <a href="#环境变量">环境变量</a> ·
+  <a href="#生产部署">生产部署</a> ·
+  <a href="#常见问题">常见问题</a>
 </p>
 
----
+> **非官方项目**：本项目与 Mistral AI 没有隶属关系。请使用自己的账号，并遵守 Mistral 服务条款、配额和使用限制。
 
-## 核心特性
+## 这是什么
 
-- **标准 OpenAI 兼容网关 (`/v1/chat/completions` & `/v1/models`)**：任何支持 OpenAI 协议的客户端（Cursor、Open WebUI、Claude/Codex 代理、OpenAI SDK、ChatBox 等）只需配置 Base URL 与网关 API Key 即可使用。
-- **多账号池与智能故障转移**：
-  - 支持通过 **PKCE 浏览器登录** 或 **手动粘贴 API Key** 绑定多个 Mistral 账号（可选配独立的 Studio/API Key 查询额度与模型）。
-  - 支持 **智能均衡（优先级 + 最低已用额度）**、**轮询 (Round Robin)**、**最低额度优先** 三种路由策略，以及 **会话账号粘性**（同一会话优先固定到同一账号以最大化命中 Mistral 前缀缓存）。
-  - 实时追踪每个账号的 `ratelimit-*` 与 `Retry-After` 响应头，遇到 `429`、`402`、`401`、`403 tier_not_allowed` 或 `5xx` 时自动记录冷却并无缝切换下一个健康账号重试。
-- **完整保留 Mistral Vibe 协议与缓存优化**：
-  - **思考档位映射 (`reasoning_effort`)**：内置目录和 `models.dev` 思考档位表，支持思考的模型默认开启 `high`（可切换透传），并将 Mistral `thinking` 块自动转为通用 `reasoning_content`、`<think>` 标签或原生格式。
-  - **严格字段清洗与工具适配**：自动剥离 Mistral 会报 `422` 的 `reasoning_content` / `cache_control` 等字段；自动将 `tool_call_id` 确定性映射为 9 位合法字符；将工具返回的图片自动顺延为紧邻的 `user` 消息。
-  - **20 图上限与前缀缓存保护**：超出 Mistral 20 张图片上限时按固定量子步长（默认 4 张）将最早的图片替换为 `"not a failed read"` 占位符，保证多轮前缀字节一致；自动对 `*.mistral.ai` 发送 `x-affinity` 粘性路由头。
-- **实时模型目录、单价与 SQLite 成本分析**：
-  - 内置 13 个主流 Mistral Vibe 模型的单价（含缓存读取价）与思考档位，支持从账号池在线同步 `/v1/models` 并结合 `models.dev` 补全元数据。
-  - 每次请求自动按模型单价落盘到 SQLite（零外部依赖，使用 Node.js 内置 `node:sqlite` + WAL 模式），支持按 24h / 7d / 30d / 全部查看总流量、缓存命中率、按模型/账号/Session 成本排行及最近请求日志。
-- **服务端安全与零依赖部署**：
-  - 零第三方 npm 依赖，无需编译原生 C++ 模块。
-  - 管理员后台使用独立 `ADMIN_TOKEN` + `HttpOnly; SameSite=Strict` 签名 Cookie；代理 API Key 仅存 SHA-256 哈希；Mistral 账号密钥在 SQLite 中采用 **AES-256-GCM** 加密存储。
+Mistral Vibe Gateway 是一个可独立部署的服务端网关。它在本地或服务器上接收标准 OpenAI Chat Completions 请求，再将请求路由到一个或多个 Mistral Vibe Code 账号，并在额度耗尽、限流或上游异常时自动切换账号。
 
----
+它适合以下场景：
 
-## 快速部署
+- 让 Cursor、Open WebUI、Cherry Studio、ChatBox、OpenAI SDK 等客户端接入 Mistral Vibe。
+- 聚合多个 Mistral 账号，统一管理额度、并发、冷却和模型可用性。
+- 在 Vibe Code 额度与 Studio/API 额度之间自动回退。
+- 需要 Web 管理后台、请求日志和成本统计，但不想引入数据库或额外 npm 依赖。
+
+## 核心能力
+
+- **OpenAI 兼容接口**：支持 `GET /v1/models` 与 `POST /v1/chat/completions`，包括流式 SSE 和非流式 JSON。
+- **多账号池与故障转移**：智能均衡、最少并发、轮询、最低额度优先；支持会话粘性和冷却恢复。
+- **双额度策略**：优先消耗 Vibe Code 额度，耗尽后自动切换到同账号的 Studio/API 额度。
+- **Mistral 协议适配**：处理 `reasoning_effort`、思考块、工具调用 ID、图片上限、前缀缓存和 `x-affinity`。
+- **实时模型与成本统计**：从账号同步模型目录，根据单价计算输入、缓存输入、输出成本，并写入 SQLite。
+- **内置 Web 控制台**：管理账号、PKCE 登录、模型、网关 API Key、路由策略、预算和请求日志。
+- **轻量部署**：零第三方 npm 依赖，使用 Node.js 内置 `node:sqlite`，可直接运行或使用 Docker Compose。
+
+```text
+OpenAI 客户端
+      │  OpenAI Chat Completions
+      ▼
+┌─────────────────────┐
+│ Mistral Vibe Gateway │
+│ 鉴权 / 调度 / 故障转移 │
+└──────────┬──────────┘
+           │
+     ┌─────┴─────┐
+     ▼           ▼
+Vibe 账号 A   Vibe 账号 B ...
+     │           │
+     └─────┬─────┘
+           ▼
+  Vibe Code / Studio API
+```
+
+## 快速开始
 
 ### 方式一：Docker Compose（推荐）
 
 ```sh
+git clone https://github.com/fengrunning/mistral-vibe-gateway.git
+cd mistral-vibe-gateway
 cp .env.example .env
-# 编辑 .env，至少修改 ADMIN_TOKEN（强烈建议设置强密码）
+```
+
+编辑 `.env`，**必须把 `ADMIN_TOKEN` 改成足够长的随机字符串**：
+
+```dotenv
+ADMIN_TOKEN=replace-with-a-long-random-admin-token
+```
+
+启动服务：
+
+```sh
 docker compose up -d --build
+docker compose logs -f
 ```
 
 启动后访问：
-- **Web 管理后台**：`http://<服务器IP>:3080/`
-- **OpenAI Base URL**：`http://<服务器IP>:3080/v1`
-- **健康检查**：`http://<服务器IP>:3080/health`
 
-数据文件持久化在宿主机 `./data/`（包含 `gateway.db` 与自动生成的 `.master.key`）。
+| 用途 | 地址 |
+| --- | --- |
+| Web 管理后台 | `http://<服务器IP>:3080/` |
+| OpenAI Base URL | `http://<服务器IP>:3080/v1` |
+| 健康检查 | `http://<服务器IP>:3080/health` |
+
+> Windows PowerShell 可使用 `Copy-Item .env.example .env` 代替 `cp`。
 
 ### 方式二：Node.js 直接运行
 
-要求 **Node.js >= 22.13**（推荐 Node 24 LTS）：
+要求 **Node.js >= 22.13**，推荐 Node.js 24 LTS。项目没有第三方 npm 依赖，不需要执行 `npm install`。
 
 ```sh
 cp .env.example .env
-# 编辑 .env 设置 ADMIN_TOKEN
+# 编辑 .env，设置 ADMIN_TOKEN
 npm start
 ```
 
-开发热重载：
+开发时自动重载：
 
 ```sh
 npm run dev
 ```
 
-> 若未配置 `ADMIN_TOKEN`，首次启动时会自动生成一个高强度随机 Token 并在终端打印一次（其哈希将保存在 SQLite 中）。
+> 如果启动时留空 `ADMIN_TOKEN`，服务会生成一个随机管理员 Token，并只在首次启动日志中打印一次。生产环境建议显式配置固定 Token。
 
----
+## 首次使用
 
-## 首次使用流程
+1. 打开 Web 控制台并登录。
+2. 进入 **账号池**，使用 **Mistral 浏览器登录 (PKCE)** 或 **手动添加账号**。
+3. 如有 Studio/API Key，可一并填写，以启用 Vibe 额度耗尽后的自动回退。
+4. 进入 **模型目录**，点击 **从账号池同步模型**。
+5. 进入 **网关与设置**，创建一个 `mvg-...` 格式的网关 API Key。
+6. 将客户端的 Base URL 设置为 `http://<host>:3080/v1`，API Key 设置为刚创建的网关 Key。
 
-1. 打开 Web 控制台 `http://<host>:3080/`，输入 `ADMIN_TOKEN` 登录。
-2. 在 **「账号池」** 页面点击 **「Mistral 浏览器登录 (PKCE)」**（或在远程部署浏览器拦截弹窗时复制授权链接在新标签页打开），也可点击 **「手动添加账号」** 填入 Vibe Code Key 与可选 Studio Key。可重复添加多个账号组成账号池。
-3. 在 **「模型目录」** 页面点击 **「从账号池同步模型」**，确认各账号套餐覆盖的模型与单价。
-4. 在 **「网关与设置」** 页面生成一个 **网关代理 API Key**（形如 `mvg-...`）。
-5. 将客户端配置为：
-   - **Base URL**：`http://<host>:3080/v1`
-   - **API Key**：刚才生成的 `mvg-...`
+PKCE 登录需要浏览器回调。远程服务器无法弹出本地浏览器时，可复制授权链接到本机浏览器完成登录。
 
-### `curl` 调用示例
+## 客户端接入
+
+| 配置项 | 值 |
+| --- | --- |
+| Base URL | `http://<host>:3080/v1` |
+| API Key | Web 控制台创建的 `mvg-...` 网关 Key |
+| Model | 从 `GET /v1/models` 返回的模型 ID |
+
+查看当前可用模型：
+
+```sh
+curl http://localhost:3080/v1/models \
+  -H "Authorization: Bearer mvg-your-gateway-key"
+```
+
+发起流式对话：
 
 ```sh
 curl http://localhost:3080/v1/chat/completions \
@@ -92,81 +150,130 @@ curl http://localhost:3080/v1/chat/completions \
   -H "X-Session-Id: session-demo-1" \
   -d '{
     "model": "deepseek-v4-1-flash-1017",
-    "messages": [{"role": "user", "content": "用一句话解释前缀缓存。"}],
+    "messages": [
+      { "role": "user", "content": "用一句话解释前缀缓存。" }
+    ],
     "stream": true
   }'
 ```
 
----
+`X-Session-Id` 为可选项。相同的会话 ID 会优先调度到同一账号，以提高 Mistral 前缀缓存命中率。
 
-## 环境变量说明
+## 环境变量
 
-| 变量名 | 默认值 | 说明 |
+| 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `HOST` | `0.0.0.0` | 监听地址 |
-| `PORT` | `3080` | 监听端口 |
-| `DATA_DIR` | `./data` | SQLite 数据库与加密主密钥存放目录 |
-| `ADMIN_TOKEN` | 自动生成 | Web 控制台管理员登录密码 / Bearer Token |
-| `PROXY_API_KEYS` | 空 | 逗号分隔的静态代理 API Key（也可在 Web 后台动态创建） |
-| `ALLOW_UNAUTHENTICATED_PROXY` | `false` | 设为 `true` 时允许无 Key 调用 `/v1/*`（仅限可信内网使用） |
-| `ENCRYPTION_KEY` | 自动生成 | 用于加密 SQLite 中 Mistral 密钥的主密钥（64 位 hex 或任意口令） |
-| `MISTRAL_API_KEY` | 空 | 可选：首次启动账号池为空时自动导入的默认 Vibe Code Key |
-| `MISTRAL_STUDIO_API_KEY` | 空 | 可选：配合上面变量使用的默认 Studio Key |
-| `MISTRAL_BASE_URL` | `https://api.mistral.ai/v1` | 默认上游 Mistral API 地址 |
-| `TRUST_PROXY` | `false` | 位于 Nginx/Caddy/Traefik 等 HTTPS 反向代理后时设为 `true` |
+| `HOST` | `0.0.0.0` | 服务监听地址 |
+| `PORT` | `3080` | 服务监听端口 |
+| `DATA_DIR` | `./data` | SQLite、主密钥等持久化数据目录 |
+| `DB_PATH` | `${DATA_DIR}/gateway.db` | 可选，自定义 SQLite 文件路径 |
+| `ADMIN_TOKEN` | 自动生成 | Web 控制台管理员密码 / Bearer Token，生产环境必须显式设置 |
+| `PROXY_API_KEYS` | 空 | 逗号分隔的静态网关 Key，也可在 Web 控制台动态创建 |
+| `ALLOW_UNAUTHENTICATED_PROXY` | `false` | 是否允许无 Key 调用 `/v1/*`，仅限可信内网 |
+| `ENCRYPTION_KEY` | 自动生成 | 加密数据库内 Mistral 密钥；支持 64 位 hex 或任意口令 |
+| `MISTRAL_API_KEY` | 空 | 首次启动且账号池为空时，自动导入的 Vibe Code Key |
+| `MISTRAL_STUDIO_API_KEY` | 空 | 与 `MISTRAL_API_KEY` 配套的 Studio/API Key |
+| `MISTRAL_BASE_URL` | `https://api.mistral.ai/v1` | 默认 Mistral 上游地址 |
+| `MISTRAL_MODELS_DEV_URL` | `https://models.dev/api.json` | 模型元数据补全源 |
+| `TRUST_PROXY` | `false` | 位于可信反向代理后时设为 `true` |
+| `MAX_BODY_BYTES` | `33554432` | 请求体上限，默认 32 MB |
 
----
+## 数据与安全
 
-## 接口总览
+- SQLite 数据库默认位于 `data/gateway.db`。
+- 如果没有配置 `ENCRYPTION_KEY`，系统会在 `data/.master.key` 自动生成主密钥。
+- **备份时必须同时备份 `gateway.db` 和 `.master.key`**，否则数据库内的 Mistral 密钥无法解密。
+- `.env`、`data/`、数据库和日志文件均已被 `.gitignore` 忽略，请勿提交到 Git。
+- 管理后台 Cookie 使用 `HttpOnly` 和 `SameSite=Strict`；网关 Key 仅保存 SHA-256 哈希；Mistral 密钥使用 AES-256-GCM 加密。
+- 不要把 `ADMIN_TOKEN` 设置为示例值，不要公开暴露无 TLS 的管理后台。
+- 不要在生产环境启用 `ALLOW_UNAUTHENTICATED_PROXY`，除非服务只在可信内网中使用。
 
-### OpenAI 兼容代理接口（代理 Key 鉴权）
-- `GET /v1/models` — 合并后的启用模型目录（附带价格、上下文、思考档位与可用账号数）
-- `POST /v1/chat/completions` — 支持流式 SSE 与非流式 JSON，自动账号调度、故障转移、图片上限保护与 SQLite 用量记录
+## 生产部署
 
-### 运维与管理接口
-- `GET /health` — 公开健康检查接口（返回服务版本与账号池健康计数）
-- `GET/POST /api/auth/{status,login,logout}` — 管理员会话登录与状态查询
-- `GET/POST/PATCH/DELETE /api/accounts` 及 `/refresh-budget`、`/discover`、`/clear-cooldown`、`/refresh-all-budgets`
-- `POST /api/pkce/start` & `GET /api/pkce/status?processId=...` — Mistral Console PKCE 浏览器授权
-- `GET /api/models`、`POST /api/models/discover`、`PATCH /api/models/:id`
-- `GET/POST/PATCH/DELETE /api/api-keys` — 网关代理 Key 管理
-- `GET/PATCH /api/settings` — 路由策略、思考协议、图片上限与缓存配置
-- `GET /api/usage?range=24h|7d|30d|all` & `GET /api/session-cost?sessionId=...` — SQLite 用量与会话成本查询
+推荐让网关监听本机回环地址，再由 Nginx、Caddy 或 Traefik 提供 HTTPS：
 
----
-
-## 目录结构
-
-```text
-src/
-├── server.js        # 服务端启动入口与优雅停机
-├── app.js           # HTTP 路由、CORS、安全头与静态控制台托管
-├── config.js        # .env 加载与运行配置校验
-├── db.js            # SQLite (node:sqlite) 持久化与 AES-256-GCM 密钥加密
-├── auth.js          # 管理员会话/Token 鉴权、CSRF 保护与代理 Key 校验
-├── catalogue.js     # 模型目录、价格计算、models.dev 补全与别名合并
-├── mistral-wire.js  # 消息清洗、工具 ID 规范化、20 图量子卸载、SSE 思考流转换
-├── pool.js          # 多账号调度、粘性会话、限流头解析、额度读取与故障转移
-├── pkce.js          # Mistral Console PKCE S256 授权流程
-├── proxy.js         # /v1/models 与 /v1/chat/completions 代理实现
-└── admin-api.js     # /api/* 管理接口
-public/
-├── index.html       # 语义化无构建 Web 管理后台
-├── styles.css       # 自适应深浅色主题与响应式布局
-└── app.js           # 控制台交互逻辑
-test/                # Node 内置测试套件 (npm test)
+```yaml
+# docker-compose.yml
+ports:
+  - "127.0.0.1:3080:3080"
 ```
 
----
+反向代理需要：
 
-## 运行测试
+- 设置 `TRUST_PROXY=true`。
+- 传递 `Host`、`X-Forwarded-For` 和 `X-Forwarded-Proto`。
+- 对 `/v1/chat/completions` 关闭响应缓冲，避免 SSE 流式输出被延迟。
+- 限制管理后台的访问来源，或增加额外身份认证。
+- 定期备份 `data/`，并限制目录权限。
+
+## 接口范围
+
+当前公开兼容接口只有：
+
+- `GET /v1/models`：返回合并后的模型目录、价格、上下文和思考档位。
+- `POST /v1/chat/completions`：对话补全，支持流式与非流式。
+
+暂不提供 Embeddings、Images、Responses API、Files 等其他 OpenAI 接口。客户端应支持自定义 OpenAI Base URL，并能接受仅实现 Chat Completions 的兼容层。
+
+其他 `/api/*` 路由由内置 Web 控制台使用，不属于稳定公共 API。
+
+## 常见问题
+
+### 登录后台时提示认证失败
+
+确认 `.env` 中的 `ADMIN_TOKEN` 已经修改，并且重启了容器或服务。若首次启动使用了自动生成的 Token，请查看启动日志；也可以通过设置新的 `ADMIN_TOKEN` 后重启来更换。
+
+### 客户端返回 401
+
+客户端应使用 Web 控制台创建的 `mvg-...` 网关 Key，而不是管理员 `ADMIN_TOKEN`。请求头格式为：
+
+```http
+Authorization: Bearer mvg-your-gateway-key
+```
+
+### 模型列表为空或提示模型不可用
+
+先在 Web 控制台执行 **从账号池同步模型**，确认至少有一个健康账号；再检查该账号套餐是否支持目标模型。
+
+### 请求中途失败或频繁切换账号
+
+检查上游限流、账号额度和网络状况。多账号场景可在设置中尝试 **最少并发优先**，并适当调整首包超时、最大并发和故障转移次数。
+
+### 流式输出在反向代理后卡住
+
+确认反向代理已关闭响应缓冲，并正确传递 `X-Forwarded-Proto`。使用 Caddy/Nginx 时不要对 SSE 响应启用压缩或缓存。
+
+### 日志出现 `ExperimentalWarning: SQLite`
+
+这是 Node.js 内置 `node:sqlite` 的实验性功能提示，通常不影响运行。生产环境建议使用 Docker 镜像中固定的 Node.js 24。
+
+## 开发与测试
 
 ```sh
 npm test
 ```
 
-## 致谢与协议
+目录概览：
 
-本项目由 DeepSeek Harness 插件 `@khuraie/dsh-mistral-vibe-provider`（派生自 Meltartica 的 `dsh-mistral-vibe`）改造而来，保留了其 Mistral 协议适配、模型目录单价、PKCE 登录与预算监控等核心能力，并重构为可独立部署的多账号服务端网关。
+```text
+src/
+├── server.js        # 启动入口与优雅停机
+├── app.js           # HTTP 路由、安全头与静态资源
+├── config.js        # 环境变量与运行配置
+├── db.js            # SQLite 持久化与密钥加密
+├── auth.js          # 管理员会话与网关 Key 鉴权
+├── catalogue.js     # 模型目录、价格与元数据
+├── mistral-wire.js  # Mistral 请求清洗、工具适配与 SSE 转换
+├── pool.js          # 多账号调度、额度、冷却与故障转移
+├── pkce.js          # PKCE S256 授权
+├── proxy.js         # OpenAI 兼容代理
+└── admin-api.js     # 管理后台 API
+public/              # 无构建步骤的 Web 控制台
+test/                # Node.js 内置测试
+```
 
-MIT © 2026 Meltartica and Mars-Sea — 详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+## 致谢与许可
+
+本项目由 DeepSeek Harness 插件 `@khuraie/dsh-mistral-vibe-provider`（派生自 Meltartica 的 `dsh-mistral-vibe`）改造而来，保留了 Mistral 协议适配、模型目录、PKCE 登录和预算监控等能力，并重构为可独立部署的多账号服务端网关。
+
+MIT © 2026 Meltartica and Mars-Sea。详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
