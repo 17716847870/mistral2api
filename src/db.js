@@ -1,0 +1,844 @@
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { DEFAULT_BASE_URL, DEFAULT_GATEWAY_SETTINGS, LEGAL_KEY, normalizeGatewaySettings } from "./config.js";
+
+function deriveMasterKey(config) {
+  if (config.encryptionKey && config.encryptionKey.length > 0) {
+    if (/^[0-9a-fA-F]{64}$/.test(config.encryptionKey)) {
+      return Buffer.from(config.encryptionKey, "hex");
+    }
+    return createHash("sha256").update(config.encryptionKey, "utf8").digest();
+  }
+  if (config.dbPath === ":memory:") {
+    return randomBytes(32);
+  }
+  mkdirSync(config.dataDir, { recursive: true });
+  const keyFile = path.join(config.dataDir, ".master.key");
+  if (existsSync(keyFile)) {
+    const raw = readFileSync(keyFile, "utf8").trim();
+    if (/^[0-9a-fA-F]{64}$/.test(raw)) {
+      return Buffer.from(raw, "hex");
+    }
+  }
+  const generated = randomBytes(32);
+  writeFileSync(keyFile, `${generated.toString("hex")}\n`, { mode: 0o600 });
+  try {
+    chmodSync(keyFile, 0o600);
+  } catch {
+    // Best effort on platforms that ignore POSIX file modes.
+  }
+  return generated;
+}
+
+export function maskSecret(value) {
+  if (typeof value !== "string" || value.length === 0) return "";
+  if (value.length <= 8) return `${value.slice(0, 2)}…${value.slice(-2)}`;
+  return `${value.slice(0, 4)}…${value.slice(-4)}`;
+}
+
+export function sha256Hex(value) {
+  return createHash("sha256").update(String(value), "utf8").digest("hex");
+}
+
+function safeJsonParse(raw, fallback) {
+  if (typeof raw !== "string" || raw.length === 0) return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+export class GatewayStore {
+  constructor(config) {
+    this.config = config;
+    if (config.dbPath !== ":memory:") {
+      mkdirSync(path.dirname(config.dbPath), { recursive: true });
+    }
+    this.masterKey = deriveMasterKey(config);
+    this.db = new DatabaseSync(config.dbPath);
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA foreign_keys = ON;
+    `);
+    this.migrate();
+    this.seedFromEnv();
+  }
+
+  encrypt(plaintext) {
+    if (typeof plaintext !== "string" || plaintext.length === 0) return "";
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.masterKey, iv);
+    const enc = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `v1:${iv.toString("hex")}:${tag.toString("hex")}:${enc.toString("hex")}`;
+  }
+
+  decrypt(payload) {
+    if (typeof payload !== "string" || payload.length === 0) return "";
+    if (!payload.startsWith("v1:")) return payload;
+    const parts = payload.split(":");
+    if (parts.length !== 4) return "";
+    try {
+      const iv = Buffer.from(parts[1], "hex");
+      const tag = Buffer.from(parts[2], "hex");
+      const data = Buffer.from(parts[3], "hex");
+      const decipher = createDecipheriv("aes-256-gcm", this.masterKey, iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
+    } catch {
+      return "";
+    }
+  }
+
+  migrate() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS accounts (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        priority INTEGER NOT NULL DEFAULT 100,
+        base_url TEXT NOT NULL DEFAULT '${DEFAULT_BASE_URL}',
+        api_key_enc TEXT NOT NULL,
+        api_key_hint TEXT NOT NULL DEFAULT '',
+        studio_key_enc TEXT NOT NULL DEFAULT '',
+        studio_key_hint TEXT NOT NULL DEFAULT '',
+        plan_name TEXT NOT NULL DEFAULT '',
+        payg INTEGER NOT NULL DEFAULT 0,
+        vibe_payg INTEGER NOT NULL DEFAULT 0,
+        vibe_budget_json TEXT NOT NULL DEFAULT '',
+        api_budget_json TEXT NOT NULL DEFAULT '',
+        budget_updated_at INTEGER NOT NULL DEFAULT 0,
+        budget_error TEXT NOT NULL DEFAULT '',
+        served_models_json TEXT NOT NULL DEFAULT '[]',
+        cooldown_until INTEGER NOT NULL DEFAULT 0,
+        cooldown_reason TEXT NOT NULL DEFAULT '',
+        last_error TEXT NOT NULL DEFAULT '',
+        last_used_at INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS proxy_keys (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        key_prefix TEXT NOT NULL,
+        key_hash TEXT NOT NULL UNIQUE,
+        key_enc TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_used_at INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS discovered_models (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        context_window INTEGER,
+        max_tokens INTEGER,
+        vision INTEGER NOT NULL DEFAULT 0,
+        reasoning INTEGER NOT NULL DEFAULT 0,
+        levels_json TEXT NOT NULL DEFAULT '[]',
+        cost_json TEXT NOT NULL DEFAULT '',
+        discovered INTEGER NOT NULL DEFAULT 0,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS request_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at INTEGER NOT NULL,
+        session_id TEXT NOT NULL DEFAULT '',
+        account_id TEXT NOT NULL DEFAULT '',
+        account_name TEXT NOT NULL DEFAULT '',
+        proxy_key_id TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL,
+        stream INTEGER NOT NULL DEFAULT 0,
+        status INTEGER NOT NULL,
+        latency_ms INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        unpriced_tokens INTEGER NOT NULL DEFAULT 0,
+        error TEXT NOT NULL DEFAULT ''
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_request_logs_session_id ON request_logs(session_id);
+      CREATE INDEX IF NOT EXISTS idx_request_logs_account_id ON request_logs(account_id);
+      CREATE INDEX IF NOT EXISTS idx_request_logs_model ON request_logs(model);
+    `);
+
+    // Additive migration for existing DBs created before proxy_keys.key_enc existed
+    const proxyKeyCols = this.db.prepare("PRAGMA table_info(proxy_keys)").all();
+    if (!proxyKeyCols.some((c) => c.name === "key_enc")) {
+      this.db.exec("ALTER TABLE proxy_keys ADD COLUMN key_enc TEXT NOT NULL DEFAULT ''");
+    }
+  }
+
+  seedFromEnv() {
+    if (!this.config.seedApiKey) return;
+    const countRow = this.db.prepare("SELECT COUNT(*) AS cnt FROM accounts").get();
+    if (Number(countRow?.cnt ?? 0) > 0) return;
+    if (!LEGAL_KEY.test(this.config.seedApiKey)) return;
+    this.createAccount({
+      name: "Default (env)",
+      apiKey: this.config.seedApiKey,
+      studioApiKey: LEGAL_KEY.test(this.config.seedStudioApiKey) ? this.config.seedStudioApiKey : "",
+      baseURL: this.config.seedBaseURL || DEFAULT_BASE_URL,
+      enabled: true,
+      priority: 100,
+    });
+  }
+
+  /* --- settings ----------------------------------------------------------- */
+
+  getRawSetting(key) {
+    const row = this.db.prepare("SELECT value FROM settings WHERE key = ?").get(key);
+    return row ? String(row.value) : undefined;
+  }
+
+  setRawSetting(key, value) {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(key, String(value), now);
+  }
+
+  getSettings() {
+    const raw = safeJsonParse(this.getRawSetting("gateway_settings"), {});
+    return normalizeGatewaySettings({ ...DEFAULT_GATEWAY_SETTINGS, ...raw });
+  }
+
+  updateSettings(patch) {
+    const current = this.getSettings();
+    const next = normalizeGatewaySettings({ ...current, ...patch });
+    this.setRawSetting("gateway_settings", JSON.stringify(next));
+    return next;
+  }
+
+  /* --- accounts ----------------------------------------------------------- */
+
+  #formatAccount(row, includeSecrets = false) {
+    if (!row) return undefined;
+    const base = {
+      id: row.id,
+      name: row.name,
+      enabled: row.enabled === 1,
+      priority: Number(row.priority),
+      baseURL: row.base_url || DEFAULT_BASE_URL,
+      hasApiKey: row.api_key_enc.length > 0,
+      apiKeyHint: row.api_key_hint || "",
+      hasStudioKey: row.studio_key_enc.length > 0,
+      studioKeyHint: row.studio_key_hint || "",
+      plan: row.plan_name || "",
+      payg: row.payg === 1,
+      vibePayg: row.vibe_payg === 1,
+      vibe: safeJsonParse(row.vibe_budget_json, null),
+      apiMeter: safeJsonParse(row.api_budget_json, null),
+      budgetUpdatedAt: Number(row.budget_updated_at) || 0,
+      budgetError: row.budget_error || "",
+      servedModels: safeJsonParse(row.served_models_json, []),
+      cooldownUntil: Number(row.cooldown_until) || 0,
+      cooldownReason: row.cooldown_reason || "",
+      lastError: row.last_error || "",
+      lastUsedAt: Number(row.last_used_at) || 0,
+      createdAt: Number(row.created_at) || 0,
+      updatedAt: Number(row.updated_at) || 0,
+    };
+    if (includeSecrets) {
+      base.apiKey = this.decrypt(row.api_key_enc);
+      base.studioApiKey = this.decrypt(row.studio_key_enc);
+    }
+    return base;
+  }
+
+  listAccounts({ includeSecrets = false } = {}) {
+    const rows = this.db
+      .prepare("SELECT * FROM accounts ORDER BY priority ASC, created_at ASC")
+      .all();
+    return rows.map((row) => this.#formatAccount(row, includeSecrets));
+  }
+
+  getAccount(id, { includeSecrets = false } = {}) {
+    const row = this.db.prepare("SELECT * FROM accounts WHERE id = ?").get(id);
+    return this.#formatAccount(row, includeSecrets);
+  }
+
+  createAccount({ name, apiKey, studioApiKey = "", baseURL = DEFAULT_BASE_URL, enabled = true, priority = 100 }) {
+    const cleanKey = String(apiKey ?? "").trim();
+    if (!cleanKey || !LEGAL_KEY.test(cleanKey)) {
+      throw new Error("A valid Mistral Vibe API key is required.");
+    }
+    const cleanStudio = String(studioApiKey ?? "").trim();
+    if (cleanStudio.length > 0 && !LEGAL_KEY.test(cleanStudio)) {
+      throw new Error("Studio API key contains invalid characters.");
+    }
+    const cleanName = String(name ?? "").trim() || `Account ${maskSecret(cleanKey)}`;
+    const cleanBase = String(baseURL ?? DEFAULT_BASE_URL).trim().replace(/\/+$/, "") || DEFAULT_BASE_URL;
+    const cleanPriority = Number.isFinite(Number(priority)) ? Math.round(Number(priority)) : 100;
+    const now = Date.now();
+    const id = `acc_${randomUUID().slice(0, 12)}`;
+
+    this.db
+      .prepare(
+        `INSERT INTO accounts (
+          id, name, enabled, priority, base_url,
+          api_key_enc, api_key_hint, studio_key_enc, studio_key_hint,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        cleanName,
+        enabled ? 1 : 0,
+        cleanPriority,
+        cleanBase,
+        this.encrypt(cleanKey),
+        maskSecret(cleanKey),
+        cleanStudio ? this.encrypt(cleanStudio) : "",
+        cleanStudio ? maskSecret(cleanStudio) : "",
+        now,
+        now,
+      );
+
+    return this.getAccount(id);
+  }
+
+  updateAccount(id, patch) {
+    const existing = this.db.prepare("SELECT * FROM accounts WHERE id = ?").get(id);
+    if (!existing) return undefined;
+
+    const updates = [];
+    const params = [];
+
+    if (typeof patch.name === "string" && patch.name.trim().length > 0) {
+      updates.push("name = ?");
+      params.push(patch.name.trim());
+    }
+    if (typeof patch.enabled === "boolean") {
+      updates.push("enabled = ?");
+      params.push(patch.enabled ? 1 : 0);
+    }
+    if (patch.priority !== undefined && Number.isFinite(Number(patch.priority))) {
+      updates.push("priority = ?");
+      params.push(Math.round(Number(patch.priority)));
+    }
+    if (typeof patch.baseURL === "string" && patch.baseURL.trim().length > 0) {
+      updates.push("base_url = ?");
+      params.push(patch.baseURL.trim().replace(/\/+$/, ""));
+    }
+    if (typeof patch.apiKey === "string" && patch.apiKey.trim().length > 0) {
+      const cleanKey = patch.apiKey.trim();
+      if (!LEGAL_KEY.test(cleanKey)) {
+        throw new Error("API key contains spaces or non-printable characters.");
+      }
+      updates.push("api_key_enc = ?", "api_key_hint = ?", "cooldown_until = 0", "cooldown_reason = ''", "last_error = ''");
+      params.push(this.encrypt(cleanKey), maskSecret(cleanKey));
+    }
+    if (typeof patch.studioApiKey === "string") {
+      const cleanStudio = patch.studioApiKey.trim();
+      if (cleanStudio.length > 0 && !LEGAL_KEY.test(cleanStudio)) {
+        throw new Error("Studio API key contains spaces or non-printable characters.");
+      }
+      updates.push("studio_key_enc = ?", "studio_key_hint = ?");
+      params.push(cleanStudio ? this.encrypt(cleanStudio) : "", cleanStudio ? maskSecret(cleanStudio) : "");
+    }
+
+    if (updates.length === 0) return this.#formatAccount(existing);
+    updates.push("updated_at = ?");
+    params.push(Date.now(), id);
+
+    this.db.prepare(`UPDATE accounts SET ${updates.join(", ")} WHERE id = ?`).run(...params);
+    return this.getAccount(id);
+  }
+
+  deleteAccount(id) {
+    const info = this.db.prepare("DELETE FROM accounts WHERE id = ?").run(id);
+    return info.changes > 0;
+  }
+
+  updateAccountBudget(id, snapshot) {
+    const now = Number(snapshot.at) || Date.now();
+    const errorMsg = [snapshot.subscriptionError, snapshot.budgetError].filter(Boolean).join("; ");
+    this.db
+      .prepare(
+        `UPDATE accounts
+         SET plan_name = COALESCE(?, plan_name),
+             payg = ?,
+             vibe_payg = ?,
+             vibe_budget_json = ?,
+             api_budget_json = ?,
+             budget_updated_at = ?,
+             budget_error = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        typeof snapshot.plan === "string" ? snapshot.plan : null,
+        snapshot.payg ? 1 : 0,
+        snapshot.vibePayg ? 1 : 0,
+        snapshot.vibe ? JSON.stringify(snapshot.vibe) : "",
+        snapshot.apiMeter ? JSON.stringify(snapshot.apiMeter) : "",
+        now,
+        errorMsg,
+        now,
+        id,
+      );
+    return this.getAccount(id);
+  }
+
+  updateAccountServedModels(id, servedModels) {
+    const list = Array.isArray(servedModels) ? [...new Set(servedModels.filter((x) => typeof x === "string" && x.length > 0))] : [];
+    this.db
+      .prepare("UPDATE accounts SET served_models_json = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(list), Date.now(), id);
+    return this.getAccount(id);
+  }
+
+  setAccountCooldown(id, { until, reason = "", lastError = "" }) {
+    this.db
+      .prepare(
+        `UPDATE accounts
+         SET cooldown_until = ?, cooldown_reason = ?, last_error = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(Math.max(0, Math.round(Number(until) || 0)), String(reason), String(lastError).slice(0, 500), Date.now(), id);
+  }
+
+  clearAccountCooldown(id) {
+    this.db
+      .prepare(
+        `UPDATE accounts
+         SET cooldown_until = 0, cooldown_reason = '', last_error = '', updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(Date.now(), id);
+    return this.getAccount(id);
+  }
+
+  touchAccountUsed(id) {
+    this.db.prepare("UPDATE accounts SET last_used_at = ? WHERE id = ?").run(Date.now(), id);
+  }
+
+  /* --- proxy keys --------------------------------------------------------- */
+
+  listProxyKeys() {
+    return this.db
+      .prepare("SELECT id, name, key_prefix, key_enc, enabled, last_used_at, created_at FROM proxy_keys ORDER BY created_at DESC")
+      .all()
+      .map((row) => {
+        const secret = row.key_enc ? this.decrypt(row.key_enc) : "";
+        return {
+          id: row.id,
+          name: row.name,
+          keyPrefix: row.key_prefix,
+          secret,
+          canCopy: secret.length > 0,
+          enabled: row.enabled === 1,
+          lastUsedAt: Number(row.last_used_at) || 0,
+          createdAt: Number(row.created_at) || 0,
+        };
+      });
+  }
+
+  createProxyKey({ name }) {
+    const cleanName = String(name ?? "").trim() || "Gateway API Key";
+    const id = `key_${randomUUID().slice(0, 12)}`;
+    const plaintext = `mvg-${randomBytes(24).toString("base64url")}`;
+    const keyPrefix = `${plaintext.slice(0, 10)}…${plaintext.slice(-4)}`;
+    const keyHash = sha256Hex(plaintext);
+    const keyEnc = this.encrypt(plaintext);
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO proxy_keys (id, name, key_prefix, key_hash, key_enc, enabled, created_at)
+         VALUES (?, ?, ?, ?, ?, 1, ?)`,
+      )
+      .run(id, cleanName, keyPrefix, keyHash, keyEnc, now);
+    return {
+      plaintext,
+      record: { id, name: cleanName, keyPrefix, secret: plaintext, canCopy: true, enabled: true, lastUsedAt: 0, createdAt: now },
+    };
+  }
+
+  toggleProxyKey(id, enabled) {
+    const info = this.db.prepare("UPDATE proxy_keys SET enabled = ? WHERE id = ?").run(enabled ? 1 : 0, id);
+    return info.changes > 0;
+  }
+
+  deleteProxyKey(id) {
+    const info = this.db.prepare("DELETE FROM proxy_keys WHERE id = ?").run(id);
+    return info.changes > 0;
+  }
+
+  verifyProxyKey(rawKey) {
+    if (typeof rawKey !== "string" || rawKey.length === 0) return null;
+    const hash = sha256Hex(rawKey);
+    const row = this.db
+      .prepare("SELECT id, name, enabled FROM proxy_keys WHERE key_hash = ?")
+      .get(hash);
+    if (!row || row.enabled !== 1) return null;
+    this.db.prepare("UPDATE proxy_keys SET last_used_at = ? WHERE id = ?").run(Date.now(), row.id);
+    return { id: row.id, name: row.name };
+  }
+
+  /* --- discovered models -------------------------------------------------- */
+
+  listStoredModels() {
+    return this.db
+      .prepare("SELECT * FROM discovered_models ORDER BY discovered DESC, id ASC")
+      .all()
+      .map((row) => {
+        const levels = safeJsonParse(row.levels_json, []);
+        const cost = safeJsonParse(row.cost_json, undefined);
+        return {
+          id: row.id,
+          name: row.name,
+          contextWindow: Number(row.context_window) || undefined,
+          maxTokens: Number(row.max_tokens) || undefined,
+          vision: row.vision === 1,
+          reasoning: row.reasoning === 1,
+          ...(Array.isArray(levels) && levels.length > 0 ? { levels } : {}),
+          ...(cost !== undefined && cost !== null ? { cost } : {}),
+          discovered: row.discovered === 1,
+          enabled: row.enabled === 1,
+          updatedAt: Number(row.updated_at) || 0,
+        };
+      });
+  }
+
+  upsertModels(rows) {
+    if (!Array.isArray(rows) || rows.length === 0) return;
+    const now = Date.now();
+    const stmt = this.db.prepare(`
+      INSERT INTO discovered_models (
+        id, name, context_window, max_tokens, vision, reasoning,
+        levels_json, cost_json, discovered, enabled, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        context_window = COALESCE(excluded.context_window, discovered_models.context_window),
+        max_tokens = COALESCE(excluded.max_tokens, discovered_models.max_tokens),
+        vision = excluded.vision,
+        reasoning = excluded.reasoning,
+        levels_json = excluded.levels_json,
+        cost_json = CASE WHEN excluded.cost_json != '' THEN excluded.cost_json ELSE discovered_models.cost_json END,
+        discovered = excluded.discovered,
+        updated_at = excluded.updated_at
+    `);
+    for (const row of rows) {
+      if (!row || typeof row.id !== "string" || row.id.length === 0) continue;
+      const vision =
+        row.vision === true ||
+        row.image === true ||
+        (Array.isArray(row.inputModalities) && row.inputModalities.includes("image"));
+      const levels = Array.isArray(row.levels) ? row.levels : [];
+      const reasoning = row.reasoning === true || levels.length > 0;
+      stmt.run(
+        row.id,
+        typeof row.name === "string" && row.name.length > 0 ? row.name : row.id,
+        Number.isSafeInteger(row.contextWindow) && row.contextWindow > 0 ? row.contextWindow : null,
+        Number.isSafeInteger(row.maxTokens) && row.maxTokens > 0 ? row.maxTokens : null,
+        vision ? 1 : 0,
+        reasoning ? 1 : 0,
+        JSON.stringify(levels),
+        row.cost ? JSON.stringify(row.cost) : "",
+        row.discovered === true ? 1 : 0,
+        now,
+      );
+    }
+  }
+
+  setModelEnabled(id, enabled) {
+    const existing = this.db.prepare("SELECT id FROM discovered_models WHERE id = ?").get(id);
+    const now = Date.now();
+    if (existing) {
+      this.db
+        .prepare("UPDATE discovered_models SET enabled = ?, updated_at = ? WHERE id = ?")
+        .run(enabled ? 1 : 0, now, id);
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO discovered_models (id, name, enabled, updated_at)
+           VALUES (?, ?, ?, ?)`,
+        )
+        .run(id, id, enabled ? 1 : 0, now);
+    }
+  }
+
+  listDisabledModelIds() {
+    return new Set(
+      this.db
+        .prepare("SELECT id FROM discovered_models WHERE enabled = 0")
+        .all()
+        .map((row) => row.id),
+    );
+  }
+
+  /* --- request logs & usage analytics ------------------------------------- */
+
+  recordRequest(entry) {
+    const now = Number(entry.createdAt) || Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO request_logs (
+          created_at, session_id, account_id, account_name, proxy_key_id,
+          model, stream, status, latency_ms,
+          input_tokens, cache_read_tokens, output_tokens, total_tokens,
+          cost_usd, unpriced_tokens, error
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        now,
+        String(entry.sessionId ?? ""),
+        String(entry.accountId ?? ""),
+        String(entry.accountName ?? ""),
+        String(entry.proxyKeyId ?? ""),
+        String(entry.model ?? ""),
+        entry.stream ? 1 : 0,
+        Number(entry.status) || 0,
+        Math.max(0, Math.round(Number(entry.latencyMs) || 0)),
+        Math.max(0, Math.round(Number(entry.inputTokens) || 0)),
+        Math.max(0, Math.round(Number(entry.cacheReadTokens) || 0)),
+        Math.max(0, Math.round(Number(entry.outputTokens) || 0)),
+        Math.max(0, Math.round(Number(entry.totalTokens) || 0)),
+        Number.isFinite(Number(entry.costUsd)) ? Number(entry.costUsd) : 0,
+        Math.max(0, Math.round(Number(entry.unpricedTokens) || 0)),
+        String(entry.error ?? "").slice(0, 600),
+      );
+  }
+
+  getUsageSummary({ sinceMs = 0, limitRecent = 40, limitSessions = 12 } = {}) {
+    const where = sinceMs > 0 ? "WHERE created_at >= ?" : "";
+    const args = sinceMs > 0 ? [sinceMs] : [];
+
+    const totalsRow = this.db
+      .prepare(
+        `SELECT
+          COUNT(*) AS requests,
+          SUM(CASE WHEN status >= 200 AND status < 300 THEN 1 ELSE 0 END) AS success_requests,
+          SUM(CASE WHEN status < 200 OR status >= 300 THEN 1 ELSE 0 END) AS error_requests,
+          COALESCE(SUM(input_tokens), 0) AS input_tokens,
+          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+          COALESCE(SUM(output_tokens), 0) AS output_tokens,
+          COALESCE(SUM(total_tokens), 0) AS total_tokens,
+          COALESCE(SUM(cost_usd), 0) AS cost_usd,
+          COALESCE(SUM(unpriced_tokens), 0) AS unpriced_tokens,
+          COALESCE(AVG(latency_ms), 0) AS avg_latency_ms
+         FROM request_logs ${where}`,
+      )
+      .get(...args);
+
+    const byModel = this.db
+      .prepare(
+        `SELECT
+          model,
+          COUNT(*) AS requests,
+          COALESCE(SUM(input_tokens), 0) AS input_tokens,
+          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+          COALESCE(SUM(output_tokens), 0) AS output_tokens,
+          COALESCE(SUM(total_tokens), 0) AS total_tokens,
+          COALESCE(SUM(cost_usd), 0) AS cost_usd
+         FROM request_logs ${where}
+         GROUP BY model
+         ORDER BY cost_usd DESC, total_tokens DESC
+         LIMIT 50`,
+      )
+      .all(...args)
+      .map((r) => ({
+        model: r.model,
+        requests: Number(r.requests),
+        inputTokens: Number(r.input_tokens),
+        cacheReadTokens: Number(r.cache_read_tokens),
+        outputTokens: Number(r.output_tokens),
+        totalTokens: Number(r.total_tokens),
+        costUsd: Number(r.cost_usd),
+      }));
+
+    const byAccount = this.db
+      .prepare(
+        `SELECT
+          account_id,
+          MAX(account_name) AS account_name,
+          COUNT(*) AS requests,
+          SUM(CASE WHEN status >= 200 AND status < 300 THEN 1 ELSE 0 END) AS success_requests,
+          COALESCE(SUM(total_tokens), 0) AS total_tokens,
+          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+          COALESCE(SUM(cost_usd), 0) AS cost_usd
+         FROM request_logs ${where}
+         GROUP BY account_id
+         ORDER BY cost_usd DESC, requests DESC
+         LIMIT 50`,
+      )
+      .all(...args)
+      .map((r) => ({
+        accountId: r.account_id,
+        accountName: r.account_name || r.account_id || "—",
+        requests: Number(r.requests),
+        successRequests: Number(r.success_requests),
+        totalTokens: Number(r.total_tokens),
+        cacheReadTokens: Number(r.cache_read_tokens),
+        costUsd: Number(r.cost_usd),
+      }));
+
+    const sessionWhere = sinceMs > 0 ? "WHERE created_at >= ? AND session_id != ''" : "WHERE session_id != ''";
+    const bySession = this.db
+      .prepare(
+        `SELECT
+          session_id,
+          COUNT(*) AS requests,
+          MAX(created_at) AS last_at,
+          COALESCE(SUM(input_tokens), 0) AS input_tokens,
+          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+          COALESCE(SUM(output_tokens), 0) AS output_tokens,
+          COALESCE(SUM(total_tokens), 0) AS total_tokens,
+          COALESCE(SUM(cost_usd), 0) AS cost_usd
+         FROM request_logs ${sessionWhere}
+         GROUP BY session_id
+         ORDER BY cost_usd DESC, total_tokens DESC
+         LIMIT ?`,
+      )
+      .all(...args, limitSessions)
+      .map((r) => ({
+        sessionId: r.session_id,
+        requests: Number(r.requests),
+        lastAt: Number(r.last_at),
+        inputTokens: Number(r.input_tokens),
+        cacheReadTokens: Number(r.cache_read_tokens),
+        outputTokens: Number(r.output_tokens),
+        totalTokens: Number(r.total_tokens),
+        costUsd: Number(r.cost_usd),
+      }));
+
+    const recent = this.db
+      .prepare(
+        `SELECT * FROM request_logs ${where}
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?`,
+      )
+      .all(...args, limitRecent)
+      .map((r) => ({
+        id: Number(r.id),
+        createdAt: Number(r.created_at),
+        sessionId: r.session_id,
+        accountId: r.account_id,
+        accountName: r.account_name,
+        model: r.model,
+        stream: r.stream === 1,
+        status: Number(r.status),
+        latencyMs: Number(r.latency_ms),
+        inputTokens: Number(r.input_tokens),
+        cacheReadTokens: Number(r.cache_read_tokens),
+        outputTokens: Number(r.output_tokens),
+        totalTokens: Number(r.total_tokens),
+        costUsd: Number(r.cost_usd),
+        error: r.error,
+      }));
+
+    const inputTokens = Number(totalsRow?.input_tokens ?? 0);
+    const cacheReadTokens = Number(totalsRow?.cache_read_tokens ?? 0);
+    const outputTokens = Number(totalsRow?.output_tokens ?? 0);
+    const totalTokens = Number(totalsRow?.total_tokens ?? 0);
+    const promptTotal = inputTokens + cacheReadTokens;
+
+    return {
+      currency: "USD",
+      totals: {
+        requests: Number(totalsRow?.requests ?? 0),
+        successRequests: Number(totalsRow?.success_requests ?? 0),
+        errorRequests: Number(totalsRow?.error_requests ?? 0),
+        inputTokens,
+        cacheReadTokens,
+        outputTokens,
+        totalTokens,
+        cacheHitRate: promptTotal > 0 ? cacheReadTokens / promptTotal : 0,
+        costUsd: Number(totalsRow?.cost_usd ?? 0),
+        unpricedTokens: Number(totalsRow?.unpriced_tokens ?? 0),
+        avgLatencyMs: Math.round(Number(totalsRow?.avg_latency_ms ?? 0)),
+      },
+      byModel,
+      byAccount,
+      bySession,
+      recent,
+    };
+  }
+
+  getSessionCost(sessionId) {
+    const row = this.db
+      .prepare(
+        `SELECT
+          COUNT(*) AS requests,
+          COALESCE(SUM(input_tokens), 0) AS input_tokens,
+          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+          COALESCE(SUM(output_tokens), 0) AS output_tokens,
+          COALESCE(SUM(total_tokens), 0) AS total_tokens,
+          COALESCE(SUM(cost_usd), 0) AS cost_usd,
+          COALESCE(SUM(unpriced_tokens), 0) AS unpriced_tokens
+         FROM request_logs
+         WHERE session_id = ?`,
+      )
+      .get(sessionId);
+    const models = this.db
+      .prepare("SELECT DISTINCT model FROM request_logs WHERE session_id = ?")
+      .all(sessionId)
+      .map((r) => r.model);
+    return {
+      sessionId,
+      currency: "USD",
+      requests: Number(row?.requests ?? 0),
+      tokens: {
+        input: Number(row?.input_tokens ?? 0),
+        cacheRead: Number(row?.cache_read_tokens ?? 0),
+        output: Number(row?.output_tokens ?? 0),
+        total: Number(row?.total_tokens ?? 0),
+      },
+      cost: Number(row?.cost_usd ?? 0),
+      unpricedTokens: Number(row?.unpriced_tokens ?? 0),
+      models,
+    };
+  }
+
+  /**
+   * Prune old or excessive request_logs rows to keep SQLite compact and fast.
+   */
+  pruneRequestLogs({ retentionDays = 7, maxRows = 200_000 } = {}) {
+    let deleted = 0;
+    if (Number.isFinite(retentionDays) && retentionDays > 0) {
+      const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
+      const info = this.db.prepare("DELETE FROM request_logs WHERE created_at < ?").run(cutoff);
+      deleted += Number(info.changes || 0);
+    }
+    if (Number.isFinite(maxRows) && maxRows > 0) {
+      const cutoffRow = this.db
+        .prepare("SELECT id FROM request_logs ORDER BY id DESC LIMIT 1 OFFSET ?")
+        .get(Math.floor(maxRows));
+      if (cutoffRow && typeof cutoffRow.id === "number") {
+        const info = this.db.prepare("DELETE FROM request_logs WHERE id <= ?").run(cutoffRow.id);
+        deleted += Number(info.changes || 0);
+      }
+    }
+    return deleted;
+  }
+
+  close() {
+    try {
+      this.db.close();
+    } catch {
+      // Already closed.
+    }
+  }
+}

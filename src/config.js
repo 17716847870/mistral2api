@@ -1,0 +1,210 @@
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+
+export const APP_NAME = "mistral-vibe-gateway";
+export const APP_VERSION = "1.0.0";
+export const ATTRIBUTION_UA = `${APP_NAME}/${APP_VERSION}`;
+export const DEFAULT_BASE_URL = "https://api.mistral.ai/v1";
+export const LEGAL_KEY = /^[\x21-\x7E]+$/;
+
+export const DEFAULT_GATEWAY_SETTINGS = {
+  defaultBaseURL: DEFAULT_BASE_URL,
+  routingStrategy: "smart", // "smart" | "least_busy" | "round_robin" | "lowest_usage"
+  stickySession: true,
+  maxConcurrentPerAccount: 10, // soft concurrency cap per account (0 = unlimited)
+  firstTokenTimeoutSec: 45, // streaming pre-first-chunk failover timeout in seconds (0 = disabled)
+  logRetentionDays: 7, // auto-prune request_logs older than N days (0 = keep forever)
+  defaultReasoningStrategy: "high", // "high" | "passthrough"
+  reasoningOutputMode: "reasoning_content", // "reasoning_content" | "mistral_native" | "think_tags"
+  replayReasoning: true,
+  sendAffinity: true,
+  budgetFallbackMode: "vibe_then_api", // "vibe_then_api" | "vibe_only" | "api_only"
+  callSource: "vibe_code",
+  bypassRewrite: false,
+  imageCapPolicy: "offload", // "offload" | "passthrough"
+  imageMaxImages: 20,
+  imageCountQuantum: 4,
+  imageMaxEdge: 1024,
+  imageMaxBytesKb: 768,
+  maxFailoverAttempts: 3,
+  budgetRefreshIntervalMin: 10,
+};
+
+/**
+ * Lightweight zero-dependency .env loader.
+ * Never overwrites variables that are already set in process.env.
+ */
+export function loadDotEnv(filePath = path.resolve(process.cwd(), ".env")) {
+  if (!existsSync(filePath)) return;
+  let content;
+  try {
+    content = readFileSync(filePath, "utf8");
+  } catch {
+    return;
+  }
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0 || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    if (process.env[key] !== undefined) continue;
+    let value = line.slice(eq + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+    ) {
+      value = value.slice(1, -1);
+    }
+    process.env[key] = value;
+  }
+}
+
+function parseBool(value, fallback = false) {
+  if (typeof value === "boolean") return value;
+  if (typeof value !== "string") return fallback;
+  const norm = value.trim().toLowerCase();
+  if (norm === "1" || norm === "true" || norm === "yes" || norm === "on") return true;
+  if (norm === "0" || norm === "false" || norm === "no" || norm === "off") return false;
+  return fallback;
+}
+
+function parsePort(value, fallback = 3080) {
+  const num = Number(value);
+  if (Number.isInteger(num) && num >= 0 && num <= 65535) return num;
+  return fallback;
+}
+
+function parseList(value) {
+  if (Array.isArray(value)) {
+    return value.map((v) => String(v).trim()).filter(Boolean);
+  }
+  if (typeof value !== "string") return [];
+  return value
+    .split(",")
+    .map((v) => v.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Load runtime configuration from environment variables plus optional overrides.
+ */
+export function loadConfig(overrides = {}, env = process.env) {
+  const host = String(overrides.host ?? env.HOST ?? "0.0.0.0").trim() || "0.0.0.0";
+  const port = parsePort(overrides.port ?? env.PORT, 3080);
+  const dataDir = path.resolve(String(overrides.dataDir ?? env.DATA_DIR ?? "./data"));
+  const dbPath = overrides.dbPath ?? env.DB_PATH ?? path.join(dataDir, "gateway.db");
+  const adminToken = String(overrides.adminToken ?? env.ADMIN_TOKEN ?? env.ADMIN_PASSWORD ?? "").trim();
+  const proxyApiKeys = parseList(overrides.proxyApiKeys ?? env.PROXY_API_KEYS ?? "");
+  const allowUnauthenticatedProxy = parseBool(
+    overrides.allowUnauthenticatedProxy ?? env.ALLOW_UNAUTHENTICATED_PROXY,
+    false,
+  );
+  const encryptionKey = String(overrides.encryptionKey ?? env.ENCRYPTION_KEY ?? "").trim();
+  const seedApiKey = String(overrides.seedApiKey ?? env.MISTRAL_API_KEY ?? "").trim();
+  const seedStudioApiKey = String(overrides.seedStudioApiKey ?? env.MISTRAL_STUDIO_API_KEY ?? "").trim();
+  const seedBaseURL = String(overrides.seedBaseURL ?? env.MISTRAL_BASE_URL ?? DEFAULT_BASE_URL).trim() || DEFAULT_BASE_URL;
+  const modelsDevUrl = String(overrides.modelsDevUrl ?? env.MISTRAL_MODELS_DEV_URL ?? "https://models.dev/api.json").trim();
+  const trustProxy = parseBool(overrides.trustProxy ?? env.TRUST_PROXY, false);
+  const maxBodyBytes = Number.isFinite(Number(overrides.maxBodyBytes ?? env.MAX_BODY_BYTES))
+    ? Math.max(1024 * 64, Number(overrides.maxBodyBytes ?? env.MAX_BODY_BYTES))
+    : 32 * 1024 * 1024; // 32 MB to support multi-image chat payloads
+
+  return {
+    host,
+    port,
+    dataDir,
+    dbPath,
+    adminToken,
+    proxyApiKeys,
+    allowUnauthenticatedProxy,
+    encryptionKey,
+    seedApiKey,
+    seedStudioApiKey,
+    seedBaseURL,
+    modelsDevUrl,
+    trustProxy,
+    maxBodyBytes,
+  };
+}
+
+/**
+ * Normalize and validate gateway settings merged with defaults.
+ */
+export function normalizeGatewaySettings(raw = {}) {
+  const routingStrategy = ["smart", "least_busy", "round_robin", "lowest_usage"].includes(raw.routingStrategy)
+    ? raw.routingStrategy
+    : DEFAULT_GATEWAY_SETTINGS.routingStrategy;
+  const defaultReasoningStrategy = ["high", "passthrough"].includes(raw.defaultReasoningStrategy)
+    ? raw.defaultReasoningStrategy
+    : DEFAULT_GATEWAY_SETTINGS.defaultReasoningStrategy;
+  const reasoningOutputMode = ["reasoning_content", "mistral_native", "think_tags"].includes(raw.reasoningOutputMode)
+    ? raw.reasoningOutputMode
+    : DEFAULT_GATEWAY_SETTINGS.reasoningOutputMode;
+  const imageCapPolicy = ["offload", "passthrough"].includes(raw.imageCapPolicy)
+    ? raw.imageCapPolicy
+    : DEFAULT_GATEWAY_SETTINGS.imageCapPolicy;
+
+  const clampInt = (val, min, max, fallback) => {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(n)));
+  };
+
+  const baseURL =
+    typeof raw.defaultBaseURL === "string" && raw.defaultBaseURL.trim().length > 0
+      ? raw.defaultBaseURL.trim().replace(/\/+$/, "")
+      : DEFAULT_GATEWAY_SETTINGS.defaultBaseURL;
+
+  const budgetFallbackMode = ["vibe_then_api", "vibe_only", "api_only"].includes(raw.budgetFallbackMode)
+    ? raw.budgetFallbackMode
+    : DEFAULT_GATEWAY_SETTINGS.budgetFallbackMode;
+  const callSource =
+    typeof raw.callSource === "string"
+      ? raw.callSource.trim().slice(0, 64)
+      : DEFAULT_GATEWAY_SETTINGS.callSource;
+
+  return {
+    defaultBaseURL: baseURL,
+    routingStrategy,
+    stickySession: raw.stickySession !== false,
+    maxConcurrentPerAccount: clampInt(
+      raw.maxConcurrentPerAccount,
+      0,
+      200,
+      DEFAULT_GATEWAY_SETTINGS.maxConcurrentPerAccount,
+    ),
+    firstTokenTimeoutSec: clampInt(
+      raw.firstTokenTimeoutSec,
+      0,
+      300,
+      DEFAULT_GATEWAY_SETTINGS.firstTokenTimeoutSec,
+    ),
+    logRetentionDays: clampInt(
+      raw.logRetentionDays,
+      0,
+      365,
+      DEFAULT_GATEWAY_SETTINGS.logRetentionDays,
+    ),
+    defaultReasoningStrategy,
+    reasoningOutputMode,
+    replayReasoning: raw.replayReasoning !== false,
+    sendAffinity: raw.sendAffinity !== false,
+    budgetFallbackMode,
+    callSource,
+    bypassRewrite: raw.bypassRewrite === true,
+    imageCapPolicy,
+    imageMaxImages: clampInt(raw.imageMaxImages, 1, 100, DEFAULT_GATEWAY_SETTINGS.imageMaxImages),
+    imageCountQuantum: clampInt(raw.imageCountQuantum, 1, 20, DEFAULT_GATEWAY_SETTINGS.imageCountQuantum),
+    imageMaxEdge: clampInt(raw.imageMaxEdge, 256, 4096, DEFAULT_GATEWAY_SETTINGS.imageMaxEdge),
+    imageMaxBytesKb: clampInt(raw.imageMaxBytesKb, 64, 8192, DEFAULT_GATEWAY_SETTINGS.imageMaxBytesKb),
+    maxFailoverAttempts: clampInt(raw.maxFailoverAttempts, 1, 20, DEFAULT_GATEWAY_SETTINGS.maxFailoverAttempts),
+    budgetRefreshIntervalMin: clampInt(
+      raw.budgetRefreshIntervalMin,
+      0,
+      1440,
+      DEFAULT_GATEWAY_SETTINGS.budgetRefreshIntervalMin,
+    ),
+  };
+}

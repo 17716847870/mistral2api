@@ -1,0 +1,22 @@
+services:
+  mistral-vibe-gateway:
+    build: .
+    image: mistral-vibe-gateway:latest
+    container_name: mistral-vibe-gateway
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3080}:3080"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3080"
+      DATA_DIR: "/app/data"
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-change-me-to-a-strong-admin-token}"
+      PROXY_API_KEYS: "${PROXY_API_KEYS:-}"
+      ALLOW_UNAUTHENTICATED_PROXY: "${ALLOW_UNAUTHENTICATED_PROXY:-false}"
+      ENCRYPTION_KEY: "${ENCRYPTION_KEY:-}"
+      MISTRAL_API_KEY: "${MISTRAL_API_KEY:-}"
+      MISTRAL_STUDIO_API_KEY: "${MISTRAL_STUDIO_API_KEY:-}"
+      MISTRAL_BASE_URL: "${MISTRAL_BASE_URL:-https://api.mistral.ai/v1}"
+      TRUST_PROXY: "${TRUST_PROXY:-false}"
+    volumes:
+      - ./data:/app/data

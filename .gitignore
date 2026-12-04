@@ -1,3 +1,9 @@
 ﻿node_modules/
-*.log
+data/
+.env
+.env.local
+*.db
+*.db-shm
+*.db-wal
 .DS_Store
+*.log

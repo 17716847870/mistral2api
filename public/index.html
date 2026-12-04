@@ -1,0 +1,611 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Mistral Vibe Gateway</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css?v=3">
+</head>
+<body>
+  <div id="live-status" class="visually-hidden" role="status" aria-live="polite"></div>
+
+  <!-- Login Gate -->
+  <main id="login-view" class="login-shell" hidden>
+    <section class="card login-card" aria-labelledby="login-heading">
+      <div class="brand-lockup">
+        <img src="/icon.svg" alt="" width="44" height="44" class="brand-icon">
+        <div>
+          <h1 id="login-heading" class="brand-title">Mistral Vibe Gateway</h1>
+          <p class="muted">管理员控制台 · OpenAI 兼容多账号网关</p>
+        </div>
+      </div>
+
+      <form id="login-form" class="stack-md" novalidate>
+        <div class="field">
+          <label for="admin-token-input">管理员 Token</label>
+          <div class="secret-wrap">
+            <input
+              id="admin-token-input"
+              name="token"
+              type="password"
+              required
+              autocomplete="current-password"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              placeholder="输入 ADMIN_TOKEN 或首次启动生成的 Token"
+              aria-describedby="login-help login-error"
+            >
+            <button
+              type="button"
+              class="icon-btn secret-toggle"
+              data-toggle-target="admin-token-input"
+              aria-pressed="false"
+              aria-label="显示 Token"
+            >显示</button>
+          </div>
+          <span id="login-help" class="hint">可通过环境变量 ADMIN_TOKEN 配置，首次未配置时可在服务端启动日志查看。</span>
+          <span id="login-error" class="field-error" role="alert"></span>
+        </div>
+
+        <button type="submit" id="login-submit" class="btn btn-primary btn-full">登录控制台</button>
+      </form>
+    </section>
+  </main>
+
+  <!-- Authenticated Dashboard -->
+  <div id="app-view" class="app-shell" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand-lockup">
+          <img src="/icon.svg" alt="" width="34" height="34" class="brand-icon">
+          <div class="brand-text">
+            <div class="brand-row">
+              <strong class="brand-name">Mistral Vibe Gateway</strong>
+              <span id="app-version" class="chip chip-neutral">v1.0.0</span>
+              <span id="pool-health-chip" class="chip chip-neutral">加载中…</span>
+            </div>
+            <span class="hint mono" id="openai-endpoint-hint">/v1</span>
+          </div>
+        </div>
+
+        <nav class="tab-nav" aria-label="控制台导航" role="tablist">
+          <button type="button" role="tab" class="tab-btn" id="tab-btn-accounts" data-tab="accounts" aria-selected="true" aria-controls="panel-accounts">账号池</button>
+          <button type="button" role="tab" class="tab-btn" id="tab-btn-models" data-tab="models" aria-selected="false" aria-controls="panel-models">模型目录</button>
+          <button type="button" role="tab" class="tab-btn" id="tab-btn-usage" data-tab="usage" aria-selected="false" aria-controls="panel-usage">用量与成本</button>
+          <button type="button" role="tab" class="tab-btn" id="tab-btn-gateway" data-tab="gateway" aria-selected="false" aria-controls="panel-gateway">网关与设置</button>
+        </nav>
+
+        <div class="topbar-actions">
+          <button type="button" id="logout-btn" class="btn btn-ghost">退出</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="container">
+      <div id="banner" class="banner" hidden role="status">
+        <span id="banner-text"></span>
+        <button type="button" id="banner-close" class="btn btn-ghost btn-sm" aria-label="关闭提示">关闭</button>
+      </div>
+
+      <!-- TAB 1: Accounts & Pool -->
+      <section id="panel-accounts" role="tabpanel" aria-labelledby="tab-btn-accounts" class="stack-lg">
+        <div class="stat-grid" id="overview-stats"></div>
+
+        <div class="section-header">
+          <div>
+            <h2>Mistral 账号池与额度</h2>
+            <p class="muted">支持多账号轮询、会话粘性缓存与 429 / 额度耗尽自动故障转移。</p>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="btn-pkce-add" class="btn btn-primary">Mistral 浏览器登录 (PKCE)</button>
+            <button type="button" id="btn-manual-add" class="btn">手动添加账号</button>
+            <button type="button" id="btn-batch-import" class="btn">批量导入</button>
+            <button type="button" id="btn-refresh-budgets" class="btn">刷新全部额度</button>
+          </div>
+        </div>
+
+        <div id="accounts-grid" class="account-grid"></div>
+      </section>
+
+      <!-- TAB 2: Models Catalogue -->
+      <section id="panel-models" role="tabpanel" aria-labelledby="tab-btn-models" class="stack-lg" hidden>
+        <div class="section-header">
+          <div>
+            <h2>模型目录与单价</h2>
+            <p class="muted">展示内置目录与从账号池实时拉取的模型，含思考档位、上下文、每百万 Token 价格与套餐可用状态。</p>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="btn-discover-models" class="btn btn-primary">从账号池同步模型</button>
+          </div>
+        </div>
+
+        <search class="filter-bar">
+          <form id="model-search-form" class="search-form">
+            <label for="model-search-input" class="visually-hidden">搜索模型</label>
+            <input
+              id="model-search-input"
+              name="q"
+              type="search"
+              placeholder="按模型名称或 ID 过滤…"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+            >
+          </form>
+          <span id="model-count-label" class="hint"></span>
+        </search>
+
+        <div tabindex="0" role="region" aria-labelledby="models-table-caption" class="table-wrapper card table-card">
+          <table class="data-table">
+            <caption id="models-table-caption" class="visually-hidden">Mistral Vibe 可用模型目录</caption>
+            <thead>
+              <tr>
+                <th scope="col">启用</th>
+                <th scope="col">模型</th>
+                <th scope="col">思考档位</th>
+                <th scope="col">能力 / 上下文</th>
+                <th scope="col">单价 (每 1M Tokens)</th>
+                <th scope="col">账号池覆盖</th>
+              </tr>
+            </thead>
+            <tbody id="models-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- TAB 3: Usage & Cost -->
+      <section id="panel-usage" role="tabpanel" aria-labelledby="tab-btn-usage" class="stack-lg" hidden>
+        <div class="section-header">
+          <div>
+            <h2>用量与成本统计</h2>
+            <p class="muted">所有经由 `/v1/chat/completions` 的请求均自动按模型目录单价落盘到 SQLite。</p>
+          </div>
+          <div class="btn-row">
+            <div class="segmented" role="group" aria-label="统计时间范围" id="usage-range-group">
+              <button type="button" class="seg-btn" data-range="24h" aria-pressed="false">24 小时</button>
+              <button type="button" class="seg-btn" data-range="7d" aria-pressed="true">7 天</button>
+              <button type="button" class="seg-btn" data-range="30d" aria-pressed="false">30 天</button>
+              <button type="button" class="seg-btn" data-range="all" aria-pressed="false">全部</button>
+            </div>
+            <button type="button" id="btn-refresh-usage" class="btn">刷新</button>
+          </div>
+        </div>
+
+        <div class="stat-grid" id="usage-stats"></div>
+
+        <div class="two-col">
+          <div class="card stack-sm">
+            <h3 id="usage-models-caption">按模型统计</h3>
+            <div tabindex="0" role="region" aria-labelledby="usage-models-caption" class="table-wrapper">
+              <table class="data-table compact">
+                <thead>
+                  <tr>
+                    <th scope="col">模型</th>
+                    <th scope="col">请求</th>
+                    <th scope="col">总 Token</th>
+                    <th scope="col">缓存读取</th>
+                    <th scope="col">估算成本</th>
+                  </tr>
+                </thead>
+                <tbody id="usage-models-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card stack-sm">
+            <h3 id="usage-accounts-caption">按账号统计</h3>
+            <div tabindex="0" role="region" aria-labelledby="usage-accounts-caption" class="table-wrapper">
+              <table class="data-table compact">
+                <thead>
+                  <tr>
+                    <th scope="col">账号</th>
+                    <th scope="col">成功 / 总数</th>
+                    <th scope="col">总 Token</th>
+                    <th scope="col">估算成本</th>
+                  </tr>
+                </thead>
+                <tbody id="usage-accounts-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="card stack-sm">
+          <h3 id="usage-sessions-caption">按会话 (Session) 花费 Top 15</h3>
+          <div tabindex="0" role="region" aria-labelledby="usage-sessions-caption" class="table-wrapper">
+            <table class="data-table compact">
+              <thead>
+                <tr>
+                  <th scope="col">Session ID</th>
+                  <th scope="col">请求数</th>
+                  <th scope="col">输入 / 缓存 / 输出</th>
+                  <th scope="col">估算成本</th>
+                  <th scope="col">最近活跃</th>
+                </tr>
+              </thead>
+              <tbody id="usage-sessions-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card stack-sm">
+          <h3 id="usage-recent-caption">最近请求明细</h3>
+          <div tabindex="0" role="region" aria-labelledby="usage-recent-caption" class="table-wrapper">
+            <table class="data-table compact">
+              <thead>
+                <tr>
+                  <th scope="col">时间</th>
+                  <th scope="col">状态</th>
+                  <th scope="col">账号</th>
+                  <th scope="col">模型</th>
+                  <th scope="col">耗时</th>
+                  <th scope="col">Token (缓存)</th>
+                  <th scope="col">成本</th>
+                </tr>
+              </thead>
+              <tbody id="usage-recent-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: Gateway API Keys & Settings -->
+      <section id="panel-gateway" role="tabpanel" aria-labelledby="tab-btn-gateway" class="stack-lg" hidden>
+        <div class="card stack-md">
+          <div class="section-header compact-header">
+            <div>
+              <h2>OpenAI 客户端接入指引</h2>
+              <p class="muted">将任意支持 OpenAI 协议的客户端（Cursor、Open WebUI、Claude/Codex 代理、OpenAI SDK 等）的 Base URL 指向下方地址。</p>
+            </div>
+            <button type="button" id="btn-copy-curl" class="btn">复制 curl 示例</button>
+          </div>
+          <pre id="connect-snippet" class="code-block"></pre>
+        </div>
+
+        <div class="card stack-md">
+          <div class="section-header compact-header">
+            <div>
+              <h2 id="keys-heading">网关代理 API Keys</h2>
+              <p class="muted" id="keys-summary-hint">客户端调用 /v1/* 接口时使用 Authorization: Bearer &lt;key&gt;。</p>
+            </div>
+          </div>
+
+          <form id="create-key-form" class="inline-form" aria-labelledby="keys-heading">
+            <div class="field flex-1">
+              <label for="new-key-name">新建 Key 备注名称</label>
+              <input id="new-key-name" name="name" type="text" required placeholder="例如：Cursor 个人 / 生产机器人" maxlength="80">
+            </div>
+            <button type="submit" class="btn btn-primary">生成 API Key</button>
+          </form>
+
+          <div tabindex="0" role="region" aria-labelledby="keys-heading" class="table-wrapper">
+            <table class="data-table compact">
+              <thead>
+                <tr>
+                  <th scope="col">名称</th>
+                  <th scope="col">API Key</th>
+                  <th scope="col">状态</th>
+                  <th scope="col">最近使用</th>
+                  <th scope="col">操作</th>
+                </tr>
+              </thead>
+              <tbody id="keys-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <form id="settings-form" class="card stack-md" aria-labelledby="settings-heading">
+          <div class="section-header compact-header">
+            <div>
+              <h2 id="settings-heading">路由、思考与图片缓存策略</h2>
+              <p class="muted">修改即时生效并持久化保存在 SQLite 中。</p>
+            </div>
+            <button type="submit" class="btn btn-primary" id="btn-save-settings">保存设置</button>
+          </div>
+
+          <div class="form-grid">
+            <fieldset class="fieldset">
+              <legend>多账号路由策略</legend>
+              <div class="radio-group">
+                <label class="choice-row"><input type="radio" name="routingStrategy" value="least_busy"> <span><strong>最少并发优先（多号推荐）</strong>：优先分给当前并发最少的健康账号，防单号过载</span></label>
+                <label class="choice-row"><input type="radio" name="routingStrategy" value="smart"> <span><strong>智能均衡</strong>：按优先级 + 最低已用额度</span></label>
+                <label class="choice-row"><input type="radio" name="routingStrategy" value="round_robin"> <span><strong>轮询 (Round Robin)</strong>：健康账号依次轮流分发</span></label>
+                <label class="choice-row"><input type="radio" name="routingStrategy" value="lowest_usage"> <span><strong>最低额度优先</strong>：始终优先调用消耗比例最低的账号</span></label>
+              </div>
+              <label class="choice-row mt-sm">
+                <input type="checkbox" id="set-stickySession" name="stickySession">
+                <span>启用会话账号粘性（同一会话优先固定到同一账号以命中前缀缓存）</span>
+              </label>
+              <div class="field mt-sm">
+                <label for="set-maxConcurrentPerAccount">单号软并发上限 (0=不限)</label>
+                <input id="set-maxConcurrentPerAccount" name="maxConcurrentPerAccount" type="number" min="0" max="200" required>
+                <span class="hint">粘性会话未超限时继续走原号保缓存；单号并发达到上限时自动溢出到空闲账号（建议 8–12）。</span>
+              </div>
+            </fieldset>
+
+            <fieldset class="fieldset">
+              <legend>思考档位与输出协议</legend>
+              <div class="radio-group">
+                <label class="choice-row"><input type="radio" name="defaultReasoningStrategy" value="high"> <span>支持思考的模型默认开启 <code>high</code>（客户端未传时）</span></label>
+                <label class="choice-row"><input type="radio" name="defaultReasoningStrategy" value="passthrough"> <span>完全透传客户端（未传时不自动附加 <code>reasoning_effort</code>）</span></label>
+              </div>
+              <div class="radio-group mt-sm">
+                <span class="hint">思考块输出格式：</span>
+                <label class="choice-row"><input type="radio" name="reasoningOutputMode" value="reasoning_content"> <span>OpenAI 通用 <code>reasoning_content</code>（推荐）</span></label>
+                <label class="choice-row"><input type="radio" name="reasoningOutputMode" value="think_tags"> <span>合并为 <code>&lt;think&gt;...&lt;/think&gt;</code> 文本标签</span></label>
+                <label class="choice-row"><input type="radio" name="reasoningOutputMode" value="mistral_native"> <span>保留 Mistral 原生 <code>thinking</code> 数组分块</span></label>
+              </div>
+              <label class="choice-row mt-sm">
+                <input type="checkbox" id="set-replayReasoning" name="replayReasoning">
+                <span>多轮对话中将历史思考内容转回 Mistral <code>thinking</code> 块</span>
+              </label>
+            </fieldset>
+
+            <fieldset class="fieldset">
+              <legend>Mistral 20 图上限与前缀缓存</legend>
+              <div class="radio-group">
+                <label class="choice-row"><input type="radio" name="imageCapPolicy" value="offload"> <span><strong>按步长自动卸载旧图（推荐）</strong>：超限时按固定批次替换为安全占位符，避免 400 并保护前缀缓存</span></label>
+                <label class="choice-row"><input type="radio" name="imageCapPolicy" value="passthrough"> <span>原样透传（不拦截超限图片）</span></label>
+              </div>
+              <div class="inline-numbers mt-sm">
+                <div class="field">
+                  <label for="set-imageMaxImages">单请求最大图片数</label>
+                  <input id="set-imageMaxImages" name="imageMaxImages" type="number" min="1" max="100" required>
+                </div>
+                <div class="field">
+                  <label for="set-imageCountQuantum">卸载量子步长</label>
+                  <input id="set-imageCountQuantum" name="imageCountQuantum" type="number" min="1" max="20" required>
+                </div>
+              </div>
+              <label class="choice-row mt-sm">
+                <input type="checkbox" id="set-sendAffinity" name="sendAffinity">
+                <span>对 <code>*.mistral.ai</code> 发送 <code>x-affinity</code> 粘性路由头（提升缓存命中）</span>
+              </label>
+              <label class="choice-row">
+                <input type="checkbox" id="set-bypassRewrite" name="bypassRewrite">
+                <span>发送 <code>x-bili-passthrough: 1</code></span>
+              </label>
+            </fieldset>
+
+            <fieldset class="fieldset">
+              <legend>上游默认与运维参数</legend>
+              <div class="field">
+                <label for="set-defaultBaseURL">默认 Mistral API Base URL</label>
+                <input
+                  id="set-defaultBaseURL"
+                  name="defaultBaseURL"
+                  type="url"
+                  required
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                >
+              </div>
+              <div class="radio-group mt-sm">
+                <span class="hint">额度扣减顺序：</span>
+                <label class="choice-row"><input type="radio" name="budgetFallbackMode" value="vibe_then_api"> <span><strong>先 Vibe Code，用完自动切 Studio / API（推荐）</strong></span></label>
+                <label class="choice-row"><input type="radio" name="budgetFallbackMode" value="vibe_only"> <span>仅使用 Vibe Code 额度（不自动切 Studio）</span></label>
+                <label class="choice-row"><input type="radio" name="budgetFallbackMode" value="api_only"> <span>仅使用 Studio / API 额度</span></label>
+              </div>
+              <div class="field mt-sm">
+                <label for="set-callSource">Vibe Code 标识 <code>metadata.call_source</code></label>
+                <input
+                  id="set-callSource"
+                  name="callSource"
+                  type="text"
+                  maxlength="64"
+                  placeholder="vibe_code"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                >
+                <span class="hint">扣减 Vibe Code 时附加 <code>{"metadata":{"call_source":"vibe_code"}}</code>；自动切到 Studio / API 时不附加该字段。</span>
+              </div>
+              <div class="inline-numbers">
+                <div class="field">
+                  <label for="set-firstTokenTimeoutSec">流式首包超时 / 切号 (秒, 0=不限)</label>
+                  <input id="set-firstTokenTimeoutSec" name="firstTokenTimeoutSec" type="number" min="0" max="300" required>
+                </div>
+                <div class="field">
+                  <label for="set-maxFailoverAttempts">单次请求最多故障转移次数</label>
+                  <input id="set-maxFailoverAttempts" name="maxFailoverAttempts" type="number" min="1" max="20" required>
+                </div>
+              </div>
+              <div class="inline-numbers">
+                <div class="field">
+                  <label for="set-budgetRefreshIntervalMin">后台自动刷新额度间隔 (分钟, 0=关闭)</label>
+                  <input id="set-budgetRefreshIntervalMin" name="budgetRefreshIntervalMin" type="number" min="0" max="1440" required>
+                </div>
+                <div class="field">
+                  <label for="set-logRetentionDays">请求日志保留天数 (0=永久)</label>
+                  <input id="set-logRetentionDays" name="logRetentionDays" type="number" min="0" max="365" required>
+                </div>
+              </div>
+              <span class="hint">流式请求超过首包超时仍未吐出第一个 chunk 时，自动中断当前账号并无感切换到池内其他空闲账号。</span>
+            </fieldset>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <!-- Dialog: Add / Edit Account -->
+  <dialog id="account-dialog" closedby="any" aria-labelledby="account-dialog-title">
+    <form id="account-form" class="dialog-body stack-md" novalidate>
+      <div class="dialog-header">
+        <h1 id="account-dialog-title" class="dialog-title">添加 Mistral 账号</h1>
+        <button type="button" class="icon-btn" data-close-dialog="account-dialog" aria-label="关闭">✕</button>
+      </div>
+      <input type="hidden" id="acc-id" name="id">
+
+      <div class="field">
+        <label for="acc-name">账号备注名</label>
+        <input id="acc-name" name="name" type="text" required placeholder="例如：主账号 Pro / Team #2" maxlength="80" autofocus>
+      </div>
+
+      <div class="field">
+        <label for="acc-apiKey">Vibe Code API Key <span id="acc-key-req" aria-hidden="true">*</span></label>
+        <div class="secret-wrap">
+          <input
+            id="acc-apiKey"
+            name="apiKey"
+            type="password"
+            autocomplete="new-password"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            placeholder="msk-…"
+          >
+          <button type="button" class="icon-btn secret-toggle" data-toggle-target="acc-apiKey" aria-pressed="false" aria-label="显示 API Key">显示</button>
+        </div>
+        <span id="acc-key-hint" class="hint">密钥在 SQLite 中采用 AES-256-GCM 加密存储。</span>
+      </div>
+
+      <div class="field">
+        <label for="acc-studioKey">Studio / API Key（可选）</label>
+        <div class="secret-wrap">
+          <input
+            id="acc-studioKey"
+            name="studioApiKey"
+            type="password"
+            autocomplete="new-password"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            placeholder="留空则复用 Vibe Code Key 查询额度与模型"
+          >
+          <button type="button" class="icon-btn secret-toggle" data-toggle-target="acc-studioKey" aria-pressed="false" aria-label="显示 Studio Key">显示</button>
+        </div>
+      </div>
+
+      <div class="inline-numbers">
+        <div class="field">
+          <label for="acc-baseURL">API Base URL</label>
+          <input id="acc-baseURL" name="baseURL" type="url" required placeholder="https://api.mistral.ai/v1" autocorrect="off" autocapitalize="none" spellcheck="false">
+        </div>
+        <div class="field">
+          <label for="acc-priority">优先级 (越小越优先)</label>
+          <input id="acc-priority" name="priority" type="number" value="100" min="1" max="9999" required>
+        </div>
+      </div>
+
+      <div id="acc-form-error" class="field-error" role="alert"></div>
+
+      <div class="dialog-actions">
+        <button type="button" class="btn" data-close-dialog="account-dialog">取消</button>
+        <button type="submit" id="acc-submit-btn" class="btn btn-primary">保存账号</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Dialog: PKCE Browser Sign-In -->
+  <dialog id="pkce-dialog" closedby="closerequest" aria-labelledby="pkce-dialog-title">
+    <div class="dialog-body stack-md">
+      <div class="dialog-header">
+        <h1 id="pkce-dialog-title" class="dialog-title">Mistral 浏览器 PKCE 登录</h1>
+        <button type="button" class="icon-btn" id="pkce-close-x" aria-label="关闭">✕</button>
+      </div>
+
+      <div id="pkce-setup" class="stack-sm">
+        <div class="field">
+          <label for="pkce-name">账号备注名（可选）</label>
+          <input id="pkce-name" type="text" placeholder="例如：Mistral Pro 账号" maxlength="80" autofocus>
+          <span class="hint">将在新窗口打开 console.mistral.ai 授权页，授权完成后服务端自动交换并加密入库。</span>
+        </div>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="pkce-cancel-setup">取消</button>
+          <button type="button" class="btn btn-primary" id="pkce-start-btn">发起授权</button>
+        </div>
+      </div>
+
+      <div id="pkce-waiting" class="stack-sm" hidden>
+        <p id="pkce-status-text" class="pkce-status">正在等待您在 Mistral 控制台完成授权…</p>
+        <div class="field">
+          <label for="pkce-url-input">授权链接（若浏览器拦截弹窗，请手动打开）</label>
+          <div class="inline-copy">
+            <input id="pkce-url-input" type="text" readonly class="mono">
+            <button type="button" id="pkce-open-link" class="btn">打开</button>
+            <button type="button" id="pkce-copy-link" class="btn">复制</button>
+          </div>
+        </div>
+        <div id="pkce-error" class="field-error" role="alert"></div>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="pkce-stop-btn">取消等待</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Dialog: Newly Created Proxy API Key -->
+  <dialog id="key-created-dialog" closedby="closerequest" aria-labelledby="key-created-title">
+    <div class="dialog-body stack-md">
+      <div class="dialog-header">
+        <h1 id="key-created-title" class="dialog-title">已生成新的网关 API Key</h1>
+        <button type="button" class="icon-btn" data-close-dialog="key-created-dialog" aria-label="关闭">✕</button>
+      </div>
+      <p class="muted">该 Key 已在 SQLite 中加密保存，后续也可随时在网关 API Key 列表中查看或再次复制。</p>
+      <div class="inline-copy">
+        <input id="created-key-value" type="text" readonly class="mono" aria-label="新生成的 API Key">
+        <button type="button" id="btn-copy-created-key" class="btn btn-primary" autofocus>复制 Key</button>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn" data-close-dialog="key-created-dialog">我已保存</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Dialog: Batch Import Accounts -->
+  <dialog id="batch-import-dialog" closedby="any" aria-labelledby="batch-import-title">
+    <form id="batch-import-form" class="dialog-body stack-md" novalidate>
+      <div class="dialog-header">
+        <h1 id="batch-import-title" class="dialog-title">批量导入 Mistral 账号</h1>
+        <button type="button" class="icon-btn" data-close-dialog="batch-import-dialog" aria-label="关闭">✕</button>
+      </div>
+
+      <div class="field">
+        <label for="batch-import-text">账号列表（每行一个）</label>
+        <textarea
+          id="batch-import-text"
+          name="text"
+          rows="8"
+          class="mono"
+          required
+          spellcheck="false"
+          placeholder="邮箱----密码----VibeKey----StudioKey&#10;或 备注----VibeKey----StudioKey&#10;或 备注----VibeKey"
+          autofocus
+        ></textarea>
+        <span class="hint">支持 <code>----</code> / <code>|</code> / 逗号分隔，自动跳过空行、<code>#</code> 注释和已存在账号，导入后自动同步额度与模型。</span>
+      </div>
+
+      <div class="field">
+        <label for="batch-import-priority">统一优先级 (越小越优先)</label>
+        <input id="batch-import-priority" name="priority" type="number" value="100" min="1" max="9999" required>
+      </div>
+
+      <div id="batch-import-error" class="field-error" role="alert"></div>
+
+      <div class="dialog-actions">
+        <button type="button" class="btn" data-close-dialog="batch-import-dialog">取消</button>
+        <button type="submit" id="batch-import-submit" class="btn btn-primary">开始导入</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Dialog: Destructive Confirmation -->
+  <dialog id="confirm-dialog" closedby="any" aria-labelledby="confirm-title">
+    <form method="dialog" class="dialog-body stack-md">
+      <h1 id="confirm-title" class="dialog-title">确认删除？</h1>
+      <p id="confirm-message" class="muted"></p>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn" autofocus>取消</button>
+        <button type="submit" value="confirm" class="btn btn-danger" id="confirm-ok-btn">确认删除</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="/app.js?v=6"></script>
+</body>
+</html>

@@ -1,0 +1,434 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import { createGatewayApp } from "../src/app.js";
+import { loadConfig } from "../src/config.js";
+
+/**
+ * Full end-to-end integration test:
+ * - Real SQLite persistence in a temp directory
+ * - Mock Mistral API + Mock Mistral Console PKCE server
+ * - Verifies admin auth, PKCE flow, account CRUD, budget/model sync,
+ *   proxy API keys, OpenAI non-stream & stream chat, automatic 429 failover,
+ *   and SQLite usage/session-cost recording.
+ */
+describe("Mistral Vibe Gateway end-to-end server", () => {
+  let tmpDir;
+  let mockServer;
+  let mockBase;
+  let app;
+  let appBase;
+  const ADMIN_TOKEN = "test-admin-secret-123";
+
+  let mockState = {
+    rateLimitKey: "vibe-key-1",
+    stallStreamKey: "",
+    exhaustVibe: false,
+    chatHits: [],
+    pkceApproved: false,
+  };
+
+  before(async () => {
+    tmpDir = mkdtempSync(path.join(os.tmpdir(), "mvg-e2e-"));
+
+    // Start mock upstream Mistral API + Console PKCE server
+    mockServer = http.createServer(async (req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      const jsonBody = rawBody ? JSON.parse(rawBody) : {};
+
+      // Mock PKCE Console endpoints
+      if (url.pathname === "/api/vibe/sign-in" && req.method === "POST") {
+        assert.equal(jsonBody.code_challenge_method, "S256");
+        assert.ok(typeof jsonBody.code_challenge === "string" && jsonBody.code_challenge.length > 20);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            process_id: "proc_e2e_1",
+            sign_in_url: `${mockBase}/approve/proc_e2e_1`,
+            poll_url: `${mockBase}/api/vibe/sign-in/proc_e2e_1/poll`,
+            expires_at: new Date(Date.now() + 300_000).toISOString(),
+          }),
+        );
+        return;
+      }
+
+      if (url.pathname === "/api/vibe/sign-in/proc_e2e_1/poll") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify(
+            mockState.pkceApproved
+              ? { status: "completed", exchange_token: "exch_tok_123" }
+              : { status: "pending" },
+          ),
+        );
+        return;
+      }
+
+      if (url.pathname === "/api/vibe/sign-in/proc_e2e_1/exchange" && req.method === "POST") {
+        assert.equal(jsonBody.exchange_token, "exch_tok_123");
+        assert.ok(typeof jsonBody.code_verifier === "string" && jsonBody.code_verifier.length > 20);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ api_key: "vibe-key-pkce-minted" }));
+        return;
+      }
+
+      // Mock Mistral Billing endpoints
+      if (url.pathname === "/v1/billing/subscription") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ plan_name: "Vibe Pro", payg_enabled: false, vibe_payg_enabled: false }));
+        return;
+      }
+
+      if (url.pathname === "/v1/billing/budget") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            vibe_budget: { usage_percentage: 25.5, initial_budget: 20, currency: "USD", reset_at: "2027-01-01T00:00:00Z" },
+            api_budget: { usage_percentage: 5.0, initial_budget: 10, currency: "USD", reset_at: "2027-01-01T00:00:00Z" },
+          }),
+        );
+        return;
+      }
+
+      // Mock /v1/models
+      if (url.pathname === "/v1/models") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              { id: "deepseek-v4-1-flash-1017", capabilities: { completion_chat: true, vision: true, reasoning: true } },
+              { id: "mistral-brand-new-2612", name: "Mistral Brand New", max_context_length: 131072, capabilities: { completion_chat: true, vision: false } },
+              { id: "mistral-embed", capabilities: { completion_chat: false } },
+            ],
+          }),
+        );
+        return;
+      }
+
+      // Mock /v1/chat/completions
+      if (url.pathname === "/v1/chat/completions" && req.method === "POST") {
+        const auth = String(req.headers.authorization || "");
+        const key = auth.replace(/^Bearer\s+/i, "");
+        mockState.chatHits.push({ key, body: jsonBody, headers: req.headers });
+
+        // Force 429 on first key to verify automatic multi-account failover
+        if (key === mockState.rateLimitKey) {
+          res.writeHead(429, { "content-type": "application/json", "retry-after": "120" });
+          res.end(JSON.stringify({ error: { message: "Rate limit exceeded on account 1" } }));
+          return;
+        }
+
+        // Simulate a streaming account that sends HTTP 200 headers but hangs before emitting token #1
+        if (mockState.stallStreamKey && key === mockState.stallStreamKey && jsonBody.stream) {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.flushHeaders();
+          const timer = setTimeout(() => {
+            if (!res.writableEnded) res.end();
+          }, 15_000);
+          req.on("close", () => clearTimeout(timer));
+          return;
+        }
+
+        // Simulate Vibe Code budget exhaustion (402 when metadata.call_source is sent)
+        if (mockState.exhaustVibe && jsonBody?.metadata?.call_source === "vibe_code") {
+          res.writeHead(402, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "Vibe Code budget exhausted" } }));
+          return;
+        }
+
+        if (jsonBody.stream) {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write(
+            'data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","model":"deepseek-v4-1-flash-1017","choices":[{"index":0,"delta":{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"thinking..."}]}]}}]}\n\n',
+          );
+          res.write(
+            'data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","model":"deepseek-v4-1-flash-1017","choices":[{"index":0,"delta":{"content":[{"type":"text","text":"Hello from stream!"}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500,"prompt_tokens_details":{"cached_tokens":600}}}\n\n',
+          );
+          res.write("data: [DONE]\n\n");
+          res.end();
+          return;
+        }
+
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "chatcmpl-n1",
+            object: "chat.completion",
+            model: jsonBody.model,
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: "assistant",
+                  content: [
+                    { type: "thinking", thinking: [{ type: "text", text: "brief thought" }] },
+                    { type: "text", text: "Hello from non-stream!" },
+                  ],
+                },
+                finish_reason: "stop",
+              },
+            ],
+            usage: {
+              prompt_tokens: 2000,
+              completion_tokens: 1000,
+              total_tokens: 3000,
+              prompt_tokens_details: { cached_tokens: 1000 },
+            },
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    await new Promise((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+    mockBase = `http://127.0.0.1:${mockServer.address().port}`;
+
+    const config = loadConfig({
+      host: "127.0.0.1",
+      port: 0,
+      dataDir: tmpDir,
+      dbPath: path.join(tmpDir, "gateway.db"),
+      adminToken: ADMIN_TOKEN,
+      seedBaseURL: `${mockBase}/v1`,
+      modelsDevUrl: `${mockBase}/no-models-dev`,
+    });
+
+    app = createGatewayApp(config, {
+      pkceConsoleBase: mockBase,
+      enableBackgroundRefresh: false,
+    });
+    const addr = await app.start();
+    appBase = `http://127.0.0.1:${addr.port}`;
+  });
+
+  after(async () => {
+    await app?.stop();
+    mockServer?.closeAllConnections?.();
+    await new Promise((resolve) => mockServer?.close(resolve));
+    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("serves /health and Web UI assets with strict CSP", async () => {
+    const health = await fetch(`${appBase}/health`).then((r) => r.json());
+    assert.equal(health.ok, true);
+    assert.equal(health.pool.total, 0);
+
+    const htmlRes = await fetch(`${appBase}/`);
+    assert.equal(htmlRes.status, 200);
+    assert.match(htmlRes.headers.get("content-security-policy") || "", /script-src 'self'/);
+    const html = await htmlRes.text();
+    assert.ok(html.includes("Mistral Vibe Gateway"));
+  });
+
+  it("enforces admin auth, supports cookie login, PKCE account binding, and failover proxy calls", async () => {
+    // 1. Unauthenticated admin access is rejected
+    const unauth = await fetch(`${appBase}/api/overview`);
+    assert.equal(unauth.status, 401);
+
+    // 2. Cookie login with ADMIN_TOKEN
+    const loginRes = await fetch(`${appBase}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: ADMIN_TOKEN }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookie = loginRes.headers.get("set-cookie").split(";")[0];
+    const adminHeaders = { cookie, "content-type": "application/json", origin: appBase };
+
+    // 3. Add two manual accounts (Account #1 will return 429, Account #2 will succeed)
+    const acc1Res = await fetch(`${appBase}/api/accounts`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "主账号-1", apiKey: "vibe-key-1", baseURL: `${mockBase}/v1`, priority: 10 }),
+    });
+    assert.equal(acc1Res.status, 201);
+    const acc1 = (await acc1Res.json()).account;
+    assert.equal(acc1.plan, "Vibe Pro");
+    assert.equal(acc1.vibe.percent, 25.5);
+
+    const acc2Res = await fetch(`${appBase}/api/accounts`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "Backup-2", apiKey: "vibe-key-2", baseURL: `${mockBase}/v1`, priority: 20 }),
+    });
+    assert.equal(acc2Res.status, 201);
+
+    // 4. Full PKCE flow adds a third account automatically
+    const pkceStart = await fetch(`${appBase}/api/pkce/start`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "PKCE Account", baseURL: `${mockBase}/v1`, priority: 30 }),
+    }).then((r) => r.json());
+    assert.equal(pkceStart.processId, "proc_e2e_1");
+
+    const pending = await fetch(`${appBase}/api/pkce/status?processId=proc_e2e_1`, { headers: { cookie } }).then((r) => r.json());
+    assert.equal(pending.status, "pending");
+
+    mockState.pkceApproved = true;
+    const completed = await fetch(`${appBase}/api/pkce/status?processId=proc_e2e_1`, { headers: { cookie } }).then((r) => r.json());
+    assert.equal(completed.status, "done");
+    assert.equal(completed.account.name, "PKCE Account");
+
+    // 5. Discover live models across pool
+    const disc = await fetch(`${appBase}/api/models/discover`, { method: "POST", headers: adminHeaders }).then((r) => r.json());
+    assert.equal(disc.ok, true);
+    assert.ok(disc.models.some((m) => m.id === "mistral-brand-new-2612"));
+
+    // 6. Create a Gateway Proxy API Key and verify it remains copyable from list
+    const keyCreated = await fetch(`${appBase}/api/api-keys`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "E2E Client" }),
+    }).then((r) => r.json());
+    assert.ok(keyCreated.plaintext.startsWith("mvg-"));
+    const proxyKey = keyCreated.plaintext;
+
+    const keysListed = await fetch(`${appBase}/api/api-keys`, { headers: { cookie } }).then((r) => r.json());
+    assert.equal(keysListed.keys.length, 1);
+    assert.equal(keysListed.keys[0].canCopy, true);
+    assert.equal(keysListed.keys[0].secret, proxyKey);
+
+    // Proxy rejected without key
+    assert.equal((await fetch(`${appBase}/v1/models`)).status, 401);
+
+    // GET /v1/models works with proxy key
+    const modelsRes = await fetch(`${appBase}/v1/models`, {
+      headers: { authorization: `Bearer ${proxyKey}` },
+    }).then((r) => r.json());
+    assert.equal(modelsRes.object, "list");
+    assert.ok(modelsRes.data.some((m) => m.id === "deepseek-v4-1-flash-1017"));
+
+    // 7. Non-streaming chat completion: Account #1 hits 429 -> seamless failover to Account #2!
+    const chatRes = await fetch(`${appBase}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${proxyKey}`,
+        "content-type": "application/json",
+        "x-session-id": "sess-e2e-42",
+      },
+      body: JSON.stringify({
+        model: "deepseek-v4-1-flash-1017",
+        messages: [{ role: "user", content: "Say hello" }],
+      }),
+    });
+    assert.equal(chatRes.status, 200);
+    assert.equal(chatRes.headers.get("x-mistral-vibe-failovers"), "1");
+    assert.equal(chatRes.headers.get("x-mistral-vibe-account"), "Backup-2");
+    assert.equal(chatRes.headers.get("x-mistral-vibe-bucket"), "vibe");
+    const chatJson = await chatRes.json();
+    assert.equal(chatJson.choices[0].message.reasoning_content, "brief thought");
+    assert.equal(chatJson.choices[0].message.content, "Hello from non-stream!");
+
+    // 8. Streaming SSE chat completion (should hit Backup-2 directly via session stickiness & cooled-down acc1)
+    const streamRes = await fetch(`${appBase}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${proxyKey}`,
+        "content-type": "application/json",
+        "x-session-id": "sess-e2e-42",
+      },
+      body: JSON.stringify({
+        model: "deepseek-v4-1-flash-1017",
+        messages: [{ role: "user", content: "Stream please" }],
+        stream: true,
+      }),
+    });
+    assert.equal(streamRes.status, 200);
+    assert.equal(streamRes.headers.get("x-mistral-vibe-failovers"), "0");
+    const sseText = await streamRes.text();
+    assert.ok(sseText.includes('"reasoning_content":"thinking..."'));
+    assert.ok(sseText.includes('"content":"Hello from stream!"'));
+    assert.ok(sseText.includes("data: [DONE]"));
+
+    // 9. Verify SQLite usage & session cost analytics
+    const usage = await fetch(`${appBase}/api/usage?range=24h`, { headers: { cookie } }).then((r) => r.json());
+    assert.equal(usage.totals.requests, 2);
+    assert.equal(usage.totals.successRequests, 2);
+    assert.equal(usage.totals.cacheReadTokens, 1600);
+    assert.ok(usage.totals.costUsd > 0);
+
+    const sessCost = await fetch(`${appBase}/api/session-cost?sessionId=sess-e2e-42`, { headers: { cookie } }).then((r) => r.json());
+    assert.equal(sessCost.requests, 2);
+    assert.deepEqual(sessCost.models, ["deepseek-v4-1-flash-1017"]);
+
+    // 10. Simulate live 402 on Vibe Code -> automatic fallback to Studio/API bucket (no metadata.call_source)
+    mockState.exhaustVibe = true;
+    const fallbackRes = await fetch(`${appBase}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${proxyKey}`,
+        "content-type": "application/json",
+        "x-session-id": "sess-e2e-42",
+      },
+      body: JSON.stringify({
+        model: "deepseek-v4-1-flash-1017",
+        messages: [{ role: "user", content: "Fallback to Studio/API" }],
+      }),
+    });
+    assert.equal(fallbackRes.status, 200);
+    assert.equal(fallbackRes.headers.get("x-mistral-vibe-bucket"), "api");
+    const lastHit = mockState.chatHits[mockState.chatHits.length - 1];
+    assert.equal("metadata" in lastHit.body, false);
+
+    // 11. Batch-import accounts (with duplicate detection and automatic budget/model sync)
+    const batchRes = await fetch(`${appBase}/api/accounts/batch-import`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        text: [
+          "batch1@example.com----pass1----mstrl_batch_vibe_1----mstrl_batch_studio_1",
+          "Backup-2----pass2----vibe-key-2----mstrl_batch_dup",
+          "batch2@example.com----pass3----mstrl_batch_vibe_2",
+        ].join("\n"),
+        baseURL: `${mockBase}/v1`,
+        priority: 50,
+      }),
+    }).then((r) => r.json());
+    assert.equal(batchRes.ok, true);
+    assert.equal(batchRes.counts.imported, 2);
+    assert.equal(batchRes.counts.skipped, 1);
+    assert.equal(batchRes.counts.failed, 0);
+    assert.equal(batchRes.imported[0].plan, "Vibe Pro");
+    assert.equal(batchRes.imported[0].hasStudioKey, true);
+    assert.equal(batchRes.imported[1].hasStudioKey, false);
+
+    // 12. Streaming pre-first-chunk timeout failover: stall pinned account (Backup-2) past 1s ->
+    //     gateway aborts before committing HTTP 200 and seamlessly fails over to another healthy account!
+    mockState.exhaustVibe = false;
+    mockState.stallStreamKey = "vibe-key-2";
+    await fetch(`${appBase}/api/settings`, {
+      method: "PATCH",
+      headers: adminHeaders,
+      body: JSON.stringify({ firstTokenTimeoutSec: 1, routingStrategy: "least_busy", stickySession: true }),
+    });
+
+    const stallRes = await fetch(`${appBase}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${proxyKey}`,
+        "content-type": "application/json",
+        "x-session-id": "sess-e2e-42",
+      },
+      body: JSON.stringify({
+        model: "deepseek-v4-1-flash-1017",
+        messages: [{ role: "user", content: "Trigger pre-first-token failover" }],
+        stream: true,
+      }),
+    });
+    assert.equal(stallRes.status, 200);
+    assert.equal(stallRes.headers.get("x-mistral-vibe-failovers"), "1");
+    assert.notEqual(stallRes.headers.get("x-mistral-vibe-account"), "Backup-2");
+    const stallBody = await stallRes.text();
+    assert.ok(stallBody.includes('"content":"Hello from stream!"'));
+    mockState.stallStreamKey = "";
+  });
+});

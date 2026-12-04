@@ -1,0 +1,282 @@
+import assert from "node:assert/strict";
+import { afterEach, describe, it } from "node:test";
+import { loadConfig } from "../src/config.js";
+import { GatewayStore } from "../src/db.js";
+import { AccountPool } from "../src/pool.js";
+
+describe("AccountPool scheduling, dual-bucket fallback, and failure handling", () => {
+  let store;
+
+  afterEach(() => {
+    store?.close();
+    store = null;
+  });
+
+  function setupPool() {
+    const config = loadConfig({ dbPath: ":memory:", seedApiKey: "" });
+    store = new GatewayStore(config);
+    const pool = new AccountPool(config, store);
+    return { store, pool };
+  }
+
+  it("selects by priority and lowest budget usage in smart mode and honors session stickiness", () => {
+    const { store, pool } = setupPool();
+    const a1 = store.createAccount({ name: "HighUsage", apiKey: "key-1", priority: 10 });
+    const a2 = store.createAccount({ name: "LowUsage", apiKey: "key-2", priority: 10 });
+
+    store.updateAccountBudget(a1.id, { vibe: { percent: 80, used: 8, total: 10, currency: "USD" } });
+    store.updateAccountBudget(a2.id, { vibe: { percent: 20, used: 2, total: 10, currency: "USD" } });
+
+    const first = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017", sessionId: "sess-A" });
+    assert.equal(first.candidates[0].account.id, a2.id);
+    assert.equal(first.candidates[0].bucket, "vibe");
+
+    // Pin session to a1 and verify stickiness overrides lowest-usage for that session
+    pool.pinSession("sess-A", a1.id);
+    const sticky = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017", sessionId: "sess-A" });
+    assert.equal(sticky.candidates[0].account.id, a1.id);
+    assert.equal(sticky.candidates[0].bucket, "vibe");
+  });
+
+  it("switches automatically from Vibe Code to Studio/API when Vibe budget is exhausted", () => {
+    const { store, pool } = setupPool();
+    const a1 = store.createAccount({ name: "Single", apiKey: "key-1", priority: 10 });
+
+    // Before exhaustion: vibe first, then api fallback
+    store.updateAccountBudget(a1.id, {
+      vibe: { percent: 40, used: 120, total: 300, currency: "USD" },
+      apiMeter: { percent: 5, used: 1.5, total: 30, currency: "USD" },
+    });
+    const normal = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" });
+    assert.deepEqual(
+      normal.candidates.map((c) => `${c.account.id}:${c.bucket}`),
+      [`${a1.id}:vibe`, `${a1.id}:api`],
+    );
+
+    // When Vibe reaches 100%, automatically switches directly to Studio/API bucket
+    store.updateAccountBudget(a1.id, {
+      vibe: { percent: 100, used: 300, total: 300, currency: "USD" },
+      apiMeter: { percent: 10, used: 3, total: 30, currency: "USD" },
+    });
+    const switched = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" });
+    assert.equal(switched.candidates.length, 1);
+    assert.equal(switched.candidates[0].account.id, a1.id);
+    assert.equal(switched.candidates[0].bucket, "api");
+    assert.equal(pool.getPoolSummary().accounts[0].activeBucket, "api");
+  });
+
+  it("exhausts all pool accounts' Vibe buckets before falling back to Studio/API", () => {
+    const { store, pool } = setupPool();
+    const a1 = store.createAccount({ name: "Acc1", apiKey: "key-1", priority: 1 });
+    const a2 = store.createAccount({ name: "Acc2", apiKey: "key-2", priority: 2 });
+
+    store.updateAccountBudget(a1.id, {
+      vibe: { percent: 100, used: 300, total: 300, currency: "USD" },
+      apiMeter: { percent: 0, used: 0, total: 30, currency: "USD" },
+    });
+    store.updateAccountBudget(a2.id, {
+      vibe: { percent: 30, used: 90, total: 300, currency: "USD" },
+      apiMeter: { percent: 0, used: 0, total: 30, currency: "USD" },
+    });
+
+    const selected = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" });
+    assert.equal(selected.candidates[0].account.id, a2.id);
+    assert.equal(selected.candidates[0].bucket, "vibe");
+    assert.equal(selected.candidates[1].account.id, a1.id);
+    assert.equal(selected.candidates[1].bucket, "api");
+  });
+
+  it("handles live 402 on Vibe bucket by allowing immediate same-account Studio/API fallback", () => {
+    const { store, pool } = setupPool();
+    const a1 = store.createAccount({ name: "Acc1", apiKey: "key-1" });
+
+    const outcome = pool.recordAccountFailure(a1.id, {
+      status: 402,
+      bodyText: "vibe budget exhausted",
+      bucket: "vibe",
+    });
+    assert.equal(outcome.failover, true);
+    assert.equal(outcome.sameAccountBucketFailover, true);
+    // Whole account is NOT locked out; only vibe bucket is cooled down
+    assert.equal(store.getAccount(a1.id).cooldownUntil, 0);
+
+    const next = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" });
+    assert.equal(next.candidates.length, 1);
+    assert.equal(next.candidates[0].bucket, "api");
+  });
+
+  it("rotates across accounts in round_robin mode", () => {
+    const { store, pool } = setupPool();
+    store.updateSettings({ routingStrategy: "round_robin", stickySession: false });
+    const a1 = store.createAccount({ name: "One", apiKey: "key-1", priority: 10 });
+    const a2 = store.createAccount({ name: "Two", apiKey: "key-2", priority: 10 });
+
+    const r1 = pool.selectCandidates({ modelId: "mistral-large-4" }).candidates[0].account.id;
+    const r2 = pool.selectCandidates({ modelId: "mistral-large-4" }).candidates[0].account.id;
+    assert.notEqual(r1, r2);
+    assert.ok([a1.id, a2.id].includes(r1));
+  });
+
+  it("prefers accounts whose live servedModels cover the requested model", () => {
+    const { store, pool } = setupPool();
+    const freeAcc = store.createAccount({ name: "Free", apiKey: "key-free", priority: 1 });
+    const proAcc = store.createAccount({ name: "Pro", apiKey: "key-pro", priority: 10 });
+
+    store.updateAccountServedModels(freeAcc.id, ["mistral-small-2603"]);
+    store.updateAccountServedModels(proAcc.id, ["mistral-small-2603", "deepseek-v4-1-flash-1017"]);
+
+    const selected = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" });
+    assert.equal(selected.candidates[0].account.id, proAcc.id);
+    assert.equal(selected.candidates[0].bucket, "vibe");
+  });
+
+  it("captures standalone Retry-After on 429 and skips cooled-down accounts", () => {
+    const { store, pool } = setupPool();
+    const a1 = store.createAccount({ name: "First", apiKey: "key-1", priority: 1 });
+    const a2 = store.createAccount({ name: "Second", apiKey: "key-2", priority: 2 });
+
+    // Standalone Retry-After with NO ratelimit-* headers
+    const outcome = pool.recordAccountFailure(a1.id, {
+      status: 429,
+      headers: { "retry-after": "120" },
+      bodyText: "rate limited",
+      bucket: "vibe",
+    });
+    assert.equal(outcome.failover, true);
+    assert.equal(outcome.sameAccountBucketFailover, false);
+    assert.ok(outcome.cooldownUntil > Date.now() + 60_000);
+
+    const next = pool.selectCandidates({ modelId: "mistral-large-4" });
+    assert.ok(next.candidates.every((c) => c.account.id === a2.id));
+  });
+
+  it("does not globally cool down an account on 403 tier_not_allowed or 400 client error", () => {
+    const { store, pool } = setupPool();
+    const a1 = store.createAccount({ name: "Acc1", apiKey: "key-1" });
+
+    const tierOutcome = pool.recordAccountFailure(a1.id, {
+      status: 403,
+      bodyText: '{"type":"tier_not_allowed","code":"1910"}',
+    });
+    assert.equal(tierOutcome.failover, true);
+    assert.equal(tierOutcome.sameAccountBucketFailover, false);
+    assert.equal(tierOutcome.cooldownUntil, 0);
+    assert.equal(store.getAccount(a1.id).cooldownUntil, 0);
+
+    const badReqOutcome = pool.recordAccountFailure(a1.id, {
+      status: 400,
+      bodyText: "invalid args",
+    });
+    assert.equal(badReqOutcome.failover, false);
+    assert.equal(store.getAccount(a1.id).cooldownUntil, 0);
+  });
+
+  it("never globally locks out a sole account on transient transport or 5xx errors", () => {
+    const { store, pool } = setupPool();
+    const sole = store.createAccount({ name: "Sole", apiKey: "key-sole" });
+
+    for (let i = 0; i < 5; i += 1) {
+      const outcome = pool.recordAccountFailure(sole.id, {
+        status: 0,
+        transportError: "fetch failed (UND_ERR_HEADERS_TIMEOUT)",
+      });
+      assert.equal(outcome.failover, true);
+      assert.equal(outcome.cooldownUntil, 0);
+    }
+    assert.equal(store.getAccount(sole.id).cooldownUntil, 0);
+    const next = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" });
+    assert.ok(next.candidates.length > 0);
+    assert.equal(next.candidates[0].account.id, sole.id);
+  });
+
+  it("cools down one account in a multi-account pool only after 3 consecutive transient failures", () => {
+    const { store, pool } = setupPool();
+    const a1 = store.createAccount({ name: "Acc1", apiKey: "key-1", priority: 1 });
+    const a2 = store.createAccount({ name: "Acc2", apiKey: "key-2", priority: 2 });
+
+    // 1st and 2nd transient errors fail over for that request without locking out a1
+    assert.equal(pool.recordAccountFailure(a1.id, { status: 0, transportError: "fetch failed" }).cooldownUntil, 0);
+    assert.equal(pool.recordAccountFailure(a1.id, { status: 502, bodyText: "bad gateway" }).cooldownUntil, 0);
+
+    // A single success resets the streak
+    pool.recordAccountSuccess(a1.id);
+    assert.equal(pool.recordAccountFailure(a1.id, { status: 0, transportError: "fetch failed" }).cooldownUntil, 0);
+    assert.equal(pool.recordAccountFailure(a1.id, { status: 0, transportError: "fetch failed" }).cooldownUntil, 0);
+    // 3rd consecutive transient failure cools down a1 briefly (15s) so traffic shifts to a2
+    const third = pool.recordAccountFailure(a1.id, { status: 503, bodyText: "unavailable" });
+    assert.ok(third.cooldownUntil > Date.now());
+    const next = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" });
+    assert.ok(next.candidates.every((c) => c.account.id === a2.id));
+  });
+
+  it("ignores Retry-After header on non-429 Cloudflare/origin 520 errors", () => {
+    const { store, pool } = setupPool();
+    const sole = store.createAccount({ name: "Sole", apiKey: "key-sole" });
+
+    pool.captureLimits(sole.id, { "retry-after": "60" }, 520);
+    const outcome = pool.recordAccountFailure(sole.id, {
+      status: 520,
+      headers: { "retry-after": "60" },
+      bodyText: "<html><title>mistral.ai | 520: Web server is returning an unknown error</title></html>",
+    });
+    assert.equal(outcome.cooldownUntil, 0);
+    assert.equal(store.getAccount(sole.id).cooldownUntil, 0);
+    const next = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" });
+    assert.ok(next.candidates.length > 0);
+    assert.equal(next.candidates[0].account.id, sole.id);
+  });
+
+  it("routes by lowest inFlight in least_busy mode and overflows sticky sessions past maxConcurrentPerAccount", () => {
+    const { store, pool } = setupPool();
+    store.updateSettings({ routingStrategy: "least_busy", stickySession: true, maxConcurrentPerAccount: 2 });
+    const a1 = store.createAccount({ name: "Acc1", apiKey: "key-1", priority: 10 });
+    const a2 = store.createAccount({ name: "Acc2", apiKey: "key-2", priority: 10 });
+
+    pool.acquireAccount(a1.id);
+    pool.acquireAccount(a1.id); // a1 at soft cap (2)
+    pool.acquireAccount(a2.id); // a2 below cap (1)
+
+    const summary = pool.getPoolSummary();
+    assert.equal(summary.counts.inFlight, 3);
+    assert.equal(summary.accounts.find((a) => a.id === a1.id).inFlight, 2);
+    assert.equal(summary.accounts.find((a) => a.id === a2.id).inFlight, 1);
+
+    // Unpinned session goes to least-busy account (a2)
+    const fresh = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017", sessionId: "sess-new" });
+    assert.equal(fresh.candidates[0].account.id, a2.id);
+
+    // Sticky session pinned to a1 overflows to a2 because a1 hit soft cap (2) while a2 has room (1 < 2)
+    pool.pinSession("sess-hot", a1.id);
+    const overflow = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017", sessionId: "sess-hot" });
+    assert.equal(overflow.candidates[0].account.id, a2.id);
+
+    // Once a1 drops below soft cap (1 < 2), sticky session stays pinned to a1 for prompt cache hits
+    pool.releaseAccount(a1.id);
+    const stickyBack = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017", sessionId: "sess-hot" });
+    assert.equal(stickyBack.candidates[0].account.id, a1.id);
+
+    // Clean up in-flight counters
+    pool.releaseAccount(a1.id);
+    pool.releaseAccount(a2.id);
+    assert.equal(pool.getTotalInFlight(), 0);
+  });
+
+  it("prunes expired and excessive request_logs rows cleanly", () => {
+    const { store } = setupPool();
+    const now = Date.now();
+    const tenDaysAgo = now - 10 * 24 * 60 * 60 * 1000;
+    store.recordRequest({ createdAt: tenDaysAgo, model: "deepseek-v4-1-flash-1017", status: 200, latencyMs: 100 });
+    store.recordRequest({ createdAt: tenDaysAgo + 1000, model: "deepseek-v4-1-flash-1017", status: 200, latencyMs: 100 });
+    for (let i = 0; i < 5; i += 1) {
+      store.recordRequest({ createdAt: now - (5 - i) * 1000, model: "deepseek-v4-1-flash-1017", status: 200, latencyMs: 100 });
+    }
+
+    const deletedByAge = store.pruneRequestLogs({ retentionDays: 7, maxRows: 1000 });
+    assert.equal(deletedByAge, 2);
+    assert.equal(store.getUsageSummary().totals.requests, 5);
+
+    const deletedByCap = store.pruneRequestLogs({ retentionDays: 7, maxRows: 3 });
+    assert.equal(deletedByCap, 2);
+    assert.equal(store.getUsageSummary().totals.requests, 3);
+  });
+});

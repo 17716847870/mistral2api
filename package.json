@@ -1,67 +1,31 @@
 {
-  "name": "@khuraie/dsh-mistral-vibe-provider",
-  "displayName": "Mistral Vibe",
-  "version": "0.2.1",
-  "description": "Mistral Vibe for DeepSeek Harness: the Vibe Code route with PKCE browser sign-in, a live model catalogue, and the real Vibe vs Studio/API budget meters.",
+  "name": "mistral-vibe-gateway",
+  "version": "1.0.0",
+  "description": "Standalone OpenAI-compatible server gateway for Mistral Vibe Code with multi-account pooling, automatic failover, PKCE browser sign-in, live budget meters, SQLite cost analytics, and a built-in Web dashboard.",
   "type": "module",
   "license": "MIT",
   "author": "Mars-Sea",
   "contributors": [
-    "Meltartica (upstream adapter this bundle is derived from)"
+    "Meltartica (upstream Mistral Vibe wire adapter)"
   ],
-  "homepage": "https://github.com/Khuraie/dsh-mistral-vibe-provider#readme",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/Khuraie/dsh-mistral-vibe-provider.git"
-  },
-  "bugs": {
-    "url": "https://github.com/Khuraie/dsh-mistral-vibe-provider/issues"
-  },
   "keywords": [
-    "deepseek-harness",
-    "dsh",
-    "dsh-plugin",
     "mistral",
     "mistral-vibe",
     "vibe-code",
-    "model-provider",
+    "openai-proxy",
+    "llm-gateway",
+    "multi-account",
     "reasoning-effort",
-    "pkce"
+    "pkce",
+    "sqlite"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22.13"
   },
-  "main": "lib/index.js",
-  "icon": "icon.svg",
-  "exports": {
-    ".": "./lib/index.js",
-    "./client": "./lib/client.js",
-    "./cordis.patch.yml": "./cordis.patch.yml",
-    "./locale/*.json": "./locale/*.json",
-    "./package.json": "./package.json"
-  },
-  "files": [
-    "lib",
-    "vendor",
-    "locale",
-    "docs",
-    "icon.svg",
-    "cordis.patch.yml",
-    "README.md",
-    "LICENSE",
-    "NOTICE"
-  ],
-  "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
-    "client": {
-      "platform": "web",
-      "inject": [
-        "@deepseek-ai/dsh-client-runtime",
-        "@deepseek-ai/dsh-client-ui-slots",
-        "@deepseek-ai/dsh-client-ui-settings"
-      ]
-    }
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test test/*.test.js"
   }
 }

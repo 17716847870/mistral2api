@@ -1,271 +1,172 @@
 <p align="center">
-  <img src="docs/banner.png" alt="Mistral Vibe for DeepSeek Harness" width="100%">
+  <img src="docs/banner.png" alt="Mistral Vibe Gateway" width="100%">
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.2.1-FF3D00?style=flat-square&labelColor=17171D">
-  <img alt="license" src="https://img.shields.io/badge/license-MIT-FF7A00?style=flat-square&labelColor=17171D">
-  <img alt="DeepSeek Harness" src="https://img.shields.io/badge/DeepSeek%20Harness-plugin-B1004B?style=flat-square&labelColor=17171D">
-  <img alt="platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-2B2B33?style=flat-square&labelColor=17171D">
-  <img alt="route" src="https://img.shields.io/badge/route-mistral--vibe-2B2B33?style=flat-square&labelColor=17171D">
+  <img alt="version" src="https://img.shields.io/badge/version-1.0.0-FF3D00?style=flat-square&labelColor=17171D">
+  <img alt="node" src="https://img.shields.io/badge/node-%3E%3D22.13-FF7A00?style=flat-square&labelColor=17171D">
+  <img alt="storage" src="https://img.shields.io/badge/storage-SQLite%20(node%3Asqlite)-B1004B?style=flat-square&labelColor=17171D">
+  <img alt="license" src="https://img.shields.io/badge/license-MIT-2B2B33?style=flat-square&labelColor=17171D">
 </p>
 
 <p align="center">
-  A DeepSeek Harness provider plugin for Mistral's Vibe Code subscription.<br>
-  PKCE browser sign-in · live model catalogue · real allowance meters · per-Session cost.
+  可独立部署到服务器的 <strong>Mistral Vibe Code</strong> OpenAI 兼容网关。<br>
+  多账号池自动轮询与故障转移 · PKCE 浏览器登录 · Vibe / Studio 双额度监控 · SQLite 用量与成本统计 · 内置 Web 控制台。
 </p>
 
-<p align="center">
-  <a href="#overview">Overview</a> ·
-  <a href="#features">Features</a> ·
-  <a href="#requirements">Requirements</a> ·
-  <a href="#installation">Installation</a> ·
-  <a href="#configuration">Configuration</a> ·
-  <a href="#images">Images</a> ·
-  <a href="#routes">Routes</a> ·
-  <a href="#troubleshooting">Troubleshooting</a> ·
-  <a href="#development">Development</a>
-</p>
+---
 
-## Overview
+## 核心特性
 
-This plugin registers the LLM provider route `mistral-vibe` against
-`https://api.mistral.ai/v1` and adds the account surface around it: sign-in
-through Mistral's own console flow, the two allowance meters, prices on every
-catalogue model, and a cost figure for the Session in progress.
+- **标准 OpenAI 兼容网关 (`/v1/chat/completions` & `/v1/models`)**：任何支持 OpenAI 协议的客户端（Cursor、Open WebUI、Claude/Codex 代理、OpenAI SDK、ChatBox 等）只需配置 Base URL 与网关 API Key 即可使用。
+- **多账号池与智能故障转移**：
+  - 支持通过 **PKCE 浏览器登录** 或 **手动粘贴 API Key** 绑定多个 Mistral 账号（可选配独立的 Studio/API Key 查询额度与模型）。
+  - 支持 **智能均衡（优先级 + 最低已用额度）**、**轮询 (Round Robin)**、**最低额度优先** 三种路由策略，以及 **会话账号粘性**（同一会话优先固定到同一账号以最大化命中 Mistral 前缀缓存）。
+  - 实时追踪每个账号的 `ratelimit-*` 与 `Retry-After` 响应头，遇到 `429`、`402`、`401`、`403 tier_not_allowed` 或 `5xx` 时自动记录冷却并无缝切换下一个健康账号重试。
+- **完整保留 Mistral Vibe 协议与缓存优化**：
+  - **思考档位映射 (`reasoning_effort`)**：内置目录和 `models.dev` 思考档位表，支持思考的模型默认开启 `high`（可切换透传），并将 Mistral `thinking` 块自动转为通用 `reasoning_content`、`<think>` 标签或原生格式。
+  - **严格字段清洗与工具适配**：自动剥离 Mistral 会报 `422` 的 `reasoning_content` / `cache_control` 等字段；自动将 `tool_call_id` 确定性映射为 9 位合法字符；将工具返回的图片自动顺延为紧邻的 `user` 消息。
+  - **20 图上限与前缀缓存保护**：超出 Mistral 20 张图片上限时按固定量子步长（默认 4 张）将最早的图片替换为 `"not a failed read"` 占位符，保证多轮前缀字节一致；自动对 `*.mistral.ai` 发送 `x-affinity` 粘性路由头。
+- **实时模型目录、单价与 SQLite 成本分析**：
+  - 内置 13 个主流 Mistral Vibe 模型的单价（含缓存读取价）与思考档位，支持从账号池在线同步 `/v1/models` 并结合 `models.dev` 补全元数据。
+  - 每次请求自动按模型单价落盘到 SQLite（零外部依赖，使用 Node.js 内置 `node:sqlite` + WAL 模式），支持按 24h / 7d / 30d / 全部查看总流量、缓存命中率、按模型/账号/Session 成本排行及最近请求日志。
+- **服务端安全与零依赖部署**：
+  - 零第三方 npm 依赖，无需编译原生 C++ 模块。
+  - 管理员后台使用独立 `ADMIN_TOKEN` + `HttpOnly; SameSite=Strict` 签名 Cookie；代理 API Key 仅存 SHA-256 哈希；Mistral 账号密钥在 SQLite 中采用 **AES-256-GCM** 加密存储。
 
-It is a community integration. It is not affiliated with Mistral, and usage made
-through the route is billed by Mistral against the same allowance the Vibe CLI
-draws on, under your own plan and terms.
+---
 
-## Features
+## 快速部署
 
-**Sign-in.** *Settings → Mistral Vibe → Sign in with Mistral* runs
-`console.mistral.ai/api/vibe/sign-in`, opens the approval page, polls the process,
-and stores the minted key in the credential store. No copy-paste, and no key value
-in the profile YAML.
-
-**Two allowance meters.** `GET /v1/billing/budget` reports the Vibe Code allowance
-and the Studio/API allowance separately. Both are drawn on the account card with
-percentage, used-of-total, currency and reset date, and again in the sidebar foot
-above the account row, where a click re-reads them and a ten-minute timer keeps
-them current. `GET /v1/billing/subscription` supplies the plan name.
-
-**A live catalogue with prices.** `/v1/models` fills the model picker. Every
-catalogue model carries its own price line, for example
-`$0.30 in · $0.007 cached · $1.20 out / 1M tokens` for DeepSeek V4.1 Flash 1017,
-taken from Mistral's model card. Rows the key cannot use stay visible but marked,
-so a `tier_not_allowed` rejection is a badge rather than a mid-turn surprise.
-
-**Cost, per model and per Session.** The picker badges each model with its
-input/output price (`$0.3/$1.2`). The composer's token-usage pill gains
-`· ≈$1.51` for the Session in progress, folded from that Session's own
-`assistant/message` usage at list prices — so a model switch mid-Session prices
-each message on the model that actually ran it. The Settings page adds a Usage
-panel with token, cache and cost totals across recent Sessions and the most
-expensive Sessions by cost.
-
-**Thinking levels.** Each model's reasoning levels are mapped onto
-`reasoning_effort`, and reasoning is streamed as a thinking block rather than as
-answer text. The default level is `high` for every model that can think, matching
-the official DeepSeek route.
-
-**Managed images.** Screenshots are downscaled, capped at Mistral's 20-image
-ceiling through the harness's durable offload protocol, and kept visible by
-default so a visual workflow can compare one render against the next. See
-[Images](#images).
-
-## Requirements
-
-| | |
-| --- | --- |
-| DeepSeek Harness | any 0.1.x or 0.2.x host that mounts `dsh-compaction-image-offload` (the shipped base does) |
-| Node.js | 20 or newer |
-| Mistral account | a Vibe Code subscription, or a Studio/API key with access to the models you pick |
-
-## Installation
-
-The package is not published on npm yet, so install it from the repository.
-`dsh plugin` forwards its arguments to `pnpm` inside the profile directory, which
-means any spec pnpm accepts works: a path, `file:`, `github:owner/repo`, or a
-published version.
-
-From the repository:
+### 方式一：Docker Compose（推荐）
 
 ```sh
-dsh plugin --profile <profile> add github:Khuraie/dsh-mistral-vibe-provider
+cp .env.example .env
+# 编辑 .env，至少修改 ADMIN_TOKEN（强烈建议设置强密码）
+docker compose up -d --build
 ```
 
-From a clone — the development setup, because the profile links the checkout and
-an edit is live after a restart:
+启动后访问：
+- **Web 管理后台**：`http://<服务器IP>:3080/`
+- **OpenAI Base URL**：`http://<服务器IP>:3080/v1`
+- **健康检查**：`http://<服务器IP>:3080/health`
+
+数据文件持久化在宿主机 `./data/`（包含 `gateway.db` 与自动生成的 `.master.key`）。
+
+### 方式二：Node.js 直接运行
+
+要求 **Node.js >= 22.13**（推荐 Node 24 LTS）：
 
 ```sh
-git clone https://github.com/Khuraie/dsh-mistral-vibe-provider
-dsh plugin --profile <profile> add ./dsh-mistral-vibe-provider
+cp .env.example .env
+# 编辑 .env 设置 ADMIN_TOKEN
+npm start
 ```
 
-`dsh plugin` installs the dependency only. The launcher stacks the patch layers
-listed in `dsh.profile.bundles`, so the package name has to be registered there
-too, in `~/.dsh/profiles/<profile>/package.json`:
+开发热重载：
 
-```json
-"dsh": {
-  "profile": {
-    "bundles": ["…", "@khuraie/dsh-mistral-vibe-provider"]
-  }
-}
+```sh
+npm run dev
 ```
 
-The in-app plugin manager performs both steps in one action. Restart DSH
-afterwards.
+> 若未配置 `ADMIN_TOKEN`，首次启动时会自动生成一个高强度随机 Token 并在终端打印一次（其哈希将保存在 SQLite 中）。
 
-Once the package is published, the shortest form becomes
-`dsh plugin --profile <profile> add @khuraie/dsh-mistral-vibe-provider`.
+---
 
-### First run
+## 首次使用流程
 
-1. Open **Settings → Mistral Vibe**.
-2. Sign in with Mistral, or paste a Vibe Code API key and select **Save key**.
-3. Select **Fetch available models** to persist the live catalogue.
-4. Select **Refresh** on the account card to read the meters.
+1. 打开 Web 控制台 `http://<host>:3080/`，输入 `ADMIN_TOKEN` 登录。
+2. 在 **「账号池」** 页面点击 **「Mistral 浏览器登录 (PKCE)」**（或在远程部署浏览器拦截弹窗时复制授权链接在新标签页打开），也可点击 **「手动添加账号」** 填入 Vibe Code Key 与可选 Studio Key。可重复添加多个账号组成账号池。
+3. 在 **「模型目录」** 页面点击 **「从账号池同步模型」**，确认各账号套餐覆盖的模型与单价。
+4. 在 **「网关与设置」** 页面生成一个 **网关代理 API Key**（形如 `mvg-...`）。
+5. 将客户端配置为：
+   - **Base URL**：`http://<host>:3080/v1`
+   - **API Key**：刚才生成的 `mvg-...`
 
-## Configuration
+### `curl` 调用示例
 
-All fields live in the plugin's row in the profile patch. Secret values are
-references, never literals.
+```sh
+curl http://localhost:3080/v1/chat/completions \
+  -H "Authorization: Bearer mvg-your-gateway-key" \
+  -H "Content-Type: application/json" \
+  -H "X-Session-Id: session-demo-1" \
+  -d '{
+    "model": "deepseek-v4-1-flash-1017",
+    "messages": [{"role": "user", "content": "用一句话解释前缀缓存。"}],
+    "stream": true
+  }'
+```
 
-| Field | Default | Purpose |
+---
+
+## 环境变量说明
+
+| 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
-| `displayName` | `Mistral Vibe` | Name shown in the picker and settings |
-| `baseURL` | `https://api.mistral.ai/v1` | API base; the affinity header is only sent to `*.mistral.ai` |
-| `apiKeyEnv` | `MISTRAL_API_KEY` | Credential reference holding the route key |
-| `apiKey` | — | Route key stored in the row; prefer the credential store |
-| `studioApiKey` | — | Studio/API key for account reads; falls back to the route key |
-| `disabledModels` | `[]` | Model ids hidden from the picker |
-| `bypassRewrite` | `true` | Send `x-bili-passthrough: 1` so an in-process rewriter relays the body verbatim |
-| `imageMaxEdge` | `1024` | Longest edge, in pixels, of a request image |
-| `imageMaxBytesKb` | `768` | Encoded byte budget for one request image |
-| `offloadSeenImages` | `false` | Opt-in cache mode; see [Images](#images) |
-| `imageKeepBatches` | `3` | In that mode, how many recent image batches keep their pixels |
-| `sendAffinity` | `true` | Send `x-affinity` so a Session stays on one backend instance |
-| `allowRemote` | `true` | Answer this page when the web UI is exposed over HTTP/S |
-| `accessToken` | — | Token required for non-same-origin requests |
-| `discoveredModels` | `[]` | Ids a live read reported |
-| `servedModels` | `[]` | The whole served surface of the last live read |
-| `modelsJson` | — | The model list a previous fetch stored |
-| `discoveredInfo` | — | Cached metadata for discovered rows |
+| `HOST` | `0.0.0.0` | 监听地址 |
+| `PORT` | `3080` | 监听端口 |
+| `DATA_DIR` | `./data` | SQLite 数据库与加密主密钥存放目录 |
+| `ADMIN_TOKEN` | 自动生成 | Web 控制台管理员登录密码 / Bearer Token |
+| `PROXY_API_KEYS` | 空 | 逗号分隔的静态代理 API Key（也可在 Web 后台动态创建） |
+| `ALLOW_UNAUTHENTICATED_PROXY` | `false` | 设为 `true` 时允许无 Key 调用 `/v1/*`（仅限可信内网使用） |
+| `ENCRYPTION_KEY` | 自动生成 | 用于加密 SQLite 中 Mistral 密钥的主密钥（64 位 hex 或任意口令） |
+| `MISTRAL_API_KEY` | 空 | 可选：首次启动账号池为空时自动导入的默认 Vibe Code Key |
+| `MISTRAL_STUDIO_API_KEY` | 空 | 可选：配合上面变量使用的默认 Studio Key |
+| `MISTRAL_BASE_URL` | `https://api.mistral.ai/v1` | 默认上游 Mistral API 地址 |
+| `TRUST_PROXY` | `false` | 位于 Nginx/Caddy/Traefik 等 HTTPS 反向代理后时设为 `true` |
 
-## Images
+---
 
-Mistral's prompt cache is a longest-common-prefix cache: it serves a request only
-when it repeats the previous one byte for byte. An image payload is the largest
-thing that can change, so this route manages images explicitly instead of
-forwarding whatever the harness hands it.
+## 接口总览
 
-### Downscaling
+### OpenAI 兼容代理接口（代理 Key 鉴权）
+- `GET /v1/models` — 合并后的启用模型目录（附带价格、上下文、思考档位与可用账号数）
+- `POST /v1/chat/completions` — 支持流式 SSE 与非流式 JSON，自动账号调度、故障转移、图片上限保护与 SQLite 用量记录
 
-Every image is re-encoded before it is sent: **1024 px** on the longest edge and
-**768 KB** encoded. In a measured Session, steps carrying a 1–4 MB screenshot fell
-to 1–26% cache hit while text-only steps in the same Session stayed at 86–100%.
-The harness default for other providers is 1568 px / 4 MB; this route trades that
-detail for cache. Raise `imageMaxEdge` or `imageMaxBytesKb` for finer detail at
-the cost of cache hits.
+### 运维与管理接口
+- `GET /health` — 公开健康检查接口（返回服务版本与账号池健康计数）
+- `GET/POST /api/auth/{status,login,logout}` — 管理员会话登录与状态查询
+- `GET/POST/PATCH/DELETE /api/accounts` 及 `/refresh-budget`、`/discover`、`/clear-cooldown`、`/refresh-all-budgets`
+- `POST /api/pkce/start` & `GET /api/pkce/status?processId=...` — Mistral Console PKCE 浏览器授权
+- `GET /api/models`、`POST /api/models/discover`、`PATCH /api/models/:id`
+- `GET/POST/PATCH/DELETE /api/api-keys` — 网关代理 Key 管理
+- `GET/PATCH /api/settings` — 路由策略、思考协议、图片上限与缓存配置
+- `GET /api/usage?range=24h|7d|30d|all` & `GET /api/session-cost?sessionId=...` — SQLite 用量与会话成本查询
 
-### The 20-image ceiling
+---
 
-Mistral rejects a request carrying more than 20 images with
-`400 invalid_request_invalid_args` ("Total number of images exceeds the maximum
-allowed of 20", code 3051). The route does not drop images itself — that would
-rewrite the transcript on every request and break the prefix cache. It fails the
-step with `IMAGE_OFFLOAD_REQUIRED` and the count it needs; the harness's
-`dsh-compaction-image-offload` plugin records one durable `image/offload`
-selection and retries. The count is retired four at a time, so the retained window
-stays between 17 and 20 images instead of collapsing to one.
-
-An offloaded image becomes a named placeholder rather than a silent gap:
+## 目录结构
 
 ```text
-[image omitted from this request to stay inside the image limit (not a failed
- read); "render-04.png" (sha256:…)]
+src/
+├── server.js        # 服务端启动入口与优雅停机
+├── app.js           # HTTP 路由、CORS、安全头与静态控制台托管
+├── config.js        # .env 加载与运行配置校验
+├── db.js            # SQLite (node:sqlite) 持久化与 AES-256-GCM 密钥加密
+├── auth.js          # 管理员会话/Token 鉴权、CSRF 保护与代理 Key 校验
+├── catalogue.js     # 模型目录、价格计算、models.dev 补全与别名合并
+├── mistral-wire.js  # 消息清洗、工具 ID 规范化、20 图量子卸载、SSE 思考流转换
+├── pool.js          # 多账号调度、粘性会话、限流头解析、额度读取与故障转移
+├── pkce.js          # Mistral Console PKCE S256 授权流程
+├── proxy.js         # /v1/models 与 /v1/chat/completions 代理实现
+└── admin-api.js     # /api/* 管理接口
+public/
+├── index.html       # 语义化无构建 Web 管理后台
+├── styles.css       # 自适应深浅色主题与响应式布局
+└── app.js           # 控制台交互逻辑
+test/                # Node 内置测试套件 (npm test)
 ```
 
-The "not a failed read" wording is deliberate: without it a model finds the
-placeholder where its own `read_image` result used to be and reports the read as
-broken, then re-reads the file.
+---
 
-### Keeping images visible
-
-Images stay on the wire up to the ceiling by default, because a visual workflow —
-render, look, edit, re-render — needs the previous render to compare against.
-
-`offloadSeenImages` is the opt-in cache mode: once the model has answered on an
-image, that image becomes a placeholder, so a new screenshot no longer rolls the
-cache back. The cost is that seeing an old image again means reading it again.
-`imageKeepBatches` decides how many recent batches stay as pixels in that mode.
-
-### Measured
-
-| Session | Images | Offloads | Cache efficiency |
-| --- | --- | --- | --- |
-| 52-image judging, earlier batch-cap design | 52 | 4 | 78.8% |
-| 192-step visual iteration, current default | 40 | 17 | **95.4%** |
-
-Keeping images and letting the budget retire four at a time measured better than
-the aggressive offloading it replaced: fewer transcript rewrites means more of the
-prefix survives.
-
-## Routes
-
-| Route | Effect |
-| --- | --- |
-| `GET/POST /mistral-vibe/config` | The row as the page needs it; no key values |
-| `POST /mistral-vibe/discover` | Merge a live `/v1/models` read into the stored list |
-| `GET /mistral-vibe/budget` | Plan name plus the Vibe and Studio/API meters |
-| `GET /mistral-vibe/session-cost?sessionId=…` | What one Session's usage cost at list prices |
-| `GET /mistral-vibe/usage` | Token, cache and cost totals across recent Sessions |
-| `POST /mistral-vibe/sign-in` | Start a PKCE attempt and answer the console URL |
-| `GET /mistral-vibe/sign-in/status?processId=…` | Poll an attempt; on approval, store the key |
-
-Every route passes DSH's own `connection.requestRejection` check before its
-handler runs. A route mounted with `webServer.register` gets none of the host's
-Host/Origin admission for free, and without that check a page on another origin
-could POST to these routes. Requests that are not same-origin must present the
-configured `accessToken`; that token is the one documented exception, because
-another page cannot read it.
-
-## Troubleshooting
-
-| Symptom | Cause and remedy |
-| --- | --- |
-| `401 access_token_required` | The request is not same-origin and no `accessToken` is configured. Set one, or reach the page over loopback. |
-| `403 {"type":"tier_not_allowed","code":"1910"}` | The model is not included in your plan. The picker marks rows that never appeared in a live read. |
-| `400 … images exceeds the maximum allowed of 20` | The harness's image-offload plugin is not mounted, so `IMAGE_OFFLOAD_REQUIRED` reached ordinary recovery. Use a host that ships it. |
-| Settings shows **no key** while chat works | The key is coming from the process environment or a legacy reference. The page reads the same lookup the route does; if they disagree, restart the host. |
-| The Usage panel stays on **Reading…** | The first scan prepares up to 100 cold Sessions and takes a few seconds. Later reads are cached for five minutes. |
-| `429` with a reset time | The route records `retry-after` and refuses further requests until the reset, rather than spending the quota on certain failures. |
-
-## Development
+## 运行测试
 
 ```sh
-node scripts/test-model-pricing.cjs      # catalogue, pricing, images, settings projection
-node scripts/test-client-surfaces.cjs    # slots, sidebar card, composer cost run
-node scripts/test-deepseek-readiness.mjs # model readiness and wire body
-node scripts/test-tool-images.mjs        # tool-result images on the wire
-node scripts/test-wire-options.mjs       # stop, effort mapping, stored-model defaults
+npm test
 ```
 
-The host half (`lib/index.js`) is plain ESM with no `@deepseek-ai/*` imports; the
-client half (`lib/client.js`) is a lazy CommonJS bundle loaded through
-`window.__ModuleLoader__`. `docs/DETAIL.md` records the design notes behind the
-wire adapter, and `docs/market-entry.yml` is the catalogue submission.
+## 致谢与协议
 
-## Credits
+本项目由 DeepSeek Harness 插件 `@khuraie/dsh-mistral-vibe-provider`（派生自 Meltartica 的 `dsh-mistral-vibe`）改造而来，保留了其 Mistral 协议适配、模型目录单价、PKCE 登录与预算监控等核心能力，并重构为可独立部署的多账号服务端网关。
 
-The wire adapter, catalogue, thinking-level contract and client shell are derived
-from **[dsh-mistral-vibe](https://github.com/meltartica/dsh-mistral-vibe)** by
-Meltartica (MIT). This bundle replaces its settings half with the account card and
-adds the sign-in, billing and usage routes. See `NOTICE`.
-
-## License
-
-MIT © 2026 Meltartica and Mars-Sea — see `LICENSE` and `NOTICE`.
+MIT © 2026 Meltartica and Mars-Sea — 详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。

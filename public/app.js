@@ -1,0 +1,1448 @@
+// Mistral Vibe Gateway — Web Dashboard Client (strict CSP, zero inline JS, safe DOM rendering)
+
+const state = {
+  authenticated: false,
+  activeTab: "accounts",
+  overview: null,
+  accounts: [],
+  models: [],
+  modelFilter: "",
+  usageRange: "7d",
+  usage: null,
+  keys: [],
+  revealedKeyIds: new Set(),
+  keysMeta: { staticKeyCount: 0, allowUnauthenticatedProxy: false },
+  settings: null,
+  pkceTargetAccountId: "",
+  pkceAbort: null,
+};
+
+/* --- Safe DOM & Formatting Helpers --------------------------------------- */
+
+function $(id) {
+  return document.getElementById(id);
+}
+
+function el(tag, attrs = null, ...children) {
+  const node = document.createElement(tag);
+  if (attrs) {
+    for (const [key, value] of Object.entries(attrs)) {
+      if (value === undefined || value === null || value === false) continue;
+      if (key === "className") {
+        node.className = value;
+      } else if (key === "dataset") {
+        for (const [dk, dv] of Object.entries(value)) node.dataset[dk] = String(dv);
+      } else if (key.startsWith("on") && typeof value === "function") {
+        node.addEventListener(key.slice(2).toLowerCase(), value);
+      } else if (key === "checked" || key === "disabled" || key === "value") {
+        node[key] = value;
+      } else if (value === true) {
+        node.setAttribute(key, "");
+      } else {
+        node.setAttribute(key, String(value));
+      }
+    }
+  }
+  for (const child of children.flat()) {
+    if (child === undefined || child === null || child === false) continue;
+    node.appendChild(typeof child === "string" || typeof child === "number" ? document.createTextNode(String(child)) : child);
+  }
+  return node;
+}
+
+function clearNode(node) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+function formatMoney(value, currency = "USD") {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  const sym = currency === "EUR" ? "€" : currency === "GBP" ? "£" : "$";
+  return sym + value.toFixed(2);
+}
+
+function formatCost(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  if (value > 0 && value < 0.005) return "<$0.01";
+  return "$" + value.toFixed(2);
+}
+
+function formatPrice(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "";
+  if (value === 0) return "$0";
+  return "$" + (value < 0.1 ? value.toFixed(3) : value.toFixed(2));
+}
+
+function formatPriceLine(cost) {
+  if (!cost || typeof cost !== "object") return "未定价";
+  const parts = [];
+  if (typeof cost.input === "number") parts.push(`${formatPrice(cost.input)} 入`);
+  if (typeof cost.cacheRead === "number") parts.push(`${formatPrice(cost.cacheRead)} 缓存`);
+  if (typeof cost.output === "number") parts.push(`${formatPrice(cost.output)} 出`);
+  return parts.length > 0 ? parts.join(" · ") : "未定价";
+}
+
+function formatTokens(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+  return String(Math.round(n));
+}
+
+function formatDateTime(ms) {
+  if (!ms || !Number.isFinite(ms)) return "—";
+  return new Date(ms).toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function formatCountdown(untilMs) {
+  const diff = Math.ceil((untilMs - Date.now()) / 1000);
+  if (diff <= 0) return "";
+  if (diff >= 60) return `${Math.ceil(diff / 60)} 分钟`;
+  return `${diff} 秒`;
+}
+
+function announce(message) {
+  const live = $("live-status");
+  if (live) live.textContent = message;
+}
+
+function showBanner(text, kind = "success") {
+  const banner = $("banner");
+  const label = $("banner-text");
+  banner.className = `banner ${kind}`;
+  label.textContent = text;
+  banner.hidden = false;
+  announce(text);
+}
+
+function hideBanner() {
+  $("banner").hidden = true;
+}
+
+/* --- API Helper ---------------------------------------------------------- */
+
+async function api(url, init = {}) {
+  const { headers: extraHeaders, ...rest } = init;
+  const response = await fetch(url, {
+    credentials: "same-origin",
+    cache: "no-store",
+    ...rest,
+    headers: {
+      ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
+      ...(extraHeaders ?? {}),
+    },
+  });
+  const text = await response.text();
+  let data = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { error: text.slice(0, 200) };
+  }
+  if (response.status === 401 && data?.code === "admin_auth_required") {
+    enterLoginView();
+    throw new Error("登录已失效，请重新登录。");
+  }
+  if (!response.ok) {
+    throw new Error(data?.error || `HTTP ${response.status}`);
+  }
+  return data;
+}
+
+/* --- Dialog Helpers (Modern Web Guidance closedby fallback) -------------- */
+
+function installDialogFallbacks() {
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    const outside = (e, dialog) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
+      let pressedOutside = false;
+      dialog.addEventListener("pointerdown", (e) => {
+        pressedOutside = outside(e, dialog);
+      });
+      dialog.addEventListener("pointerup", (e) => {
+        if (pressedOutside && outside(e, dialog)) dialog.close();
+      });
+    }
+  }
+  for (const btn of document.querySelectorAll("[data-close-dialog]")) {
+    btn.addEventListener("click", () => {
+      const dlg = $(btn.dataset.closeDialog);
+      if (dlg?.open) dlg.close();
+    });
+  }
+}
+
+function confirmAction(title, message, okLabel = "确认删除") {
+  const dlg = $("confirm-dialog");
+  $("confirm-title").textContent = title;
+  $("confirm-message").textContent = message;
+  $("confirm-ok-btn").textContent = okLabel;
+  dlg.returnValue = "";
+  return new Promise((resolve) => {
+    const onClose = () => {
+      const result = dlg.returnValue === "confirm";
+      dlg.returnValue = "";
+      resolve(result);
+    };
+    dlg.addEventListener("close", onClose, { once: true });
+    dlg.showModal();
+  });
+}
+
+/* --- Secret Reveal Toggles ----------------------------------------------- */
+
+function installSecretToggles() {
+  for (const btn of document.querySelectorAll(".secret-toggle")) {
+    btn.addEventListener("click", () => {
+      const input = $(btn.dataset.toggleTarget);
+      if (!input) return;
+      const reveal = input.type === "password";
+      input.type = reveal ? "text" : "password";
+      btn.setAttribute("aria-pressed", String(reveal));
+      btn.textContent = reveal ? "隐藏" : "显示";
+      btn.setAttribute("aria-label", reveal ? "隐藏密钥" : "显示密钥");
+    });
+  }
+}
+
+/* --- View Switching ------------------------------------------------------ */
+
+function enterLoginView() {
+  state.authenticated = false;
+  $("app-view").hidden = true;
+  $("login-view").hidden = false;
+  $("admin-token-input").focus();
+}
+
+function enterAppView() {
+  state.authenticated = true;
+  $("login-view").hidden = true;
+  $("app-view").hidden = false;
+  $("openai-endpoint-hint").textContent = `${window.location.origin}/v1`;
+  renderConnectSnippet();
+}
+
+function switchTab(tab) {
+  state.activeTab = tab;
+  for (const btn of document.querySelectorAll(".tab-btn")) {
+    const active = btn.dataset.tab === tab;
+    btn.setAttribute("aria-selected", String(active));
+  }
+  for (const name of ["accounts", "models", "usage", "gateway"]) {
+    $(`panel-${name}`).hidden = name !== tab;
+  }
+  if (tab === "accounts") void loadOverviewAndAccounts();
+  if (tab === "models") void loadModels();
+  if (tab === "usage") void loadUsage();
+  if (tab === "gateway") void loadGatewayTab();
+}
+
+/* --- Rendering: Overview & Accounts -------------------------------------- */
+
+function buildMeter(label, meter, failed = false) {
+  const pct = meter && typeof meter.percent === "number" ? Math.max(0, Math.min(100, meter.percent)) : null;
+  const hot = pct !== null && pct >= 90;
+  const moneyText =
+    meter && typeof meter.used === "number" && typeof meter.total === "number"
+      ? `${formatMoney(meter.used, meter.currency)} / ${formatMoney(meter.total, meter.currency)}`
+      : failed
+        ? "读取失败"
+        : "未读取";
+  const resetDate =
+    meter && typeof meter.resetAt === "string" && Number.isFinite(Date.parse(meter.resetAt))
+      ? `重置于 ${new Date(meter.resetAt).toISOString().slice(0, 10)}`
+      : "";
+
+  return el(
+    "div",
+    { className: "meter" },
+    el(
+      "div",
+      { className: "meter-row" },
+      el("span", { className: "meter-label" }, label),
+      el(
+        "span",
+        { className: "meter-nums" },
+        el("span", { className: `meter-pct${hot ? " hot" : ""}` }, pct === null ? "—" : `${pct.toFixed(1)}%`),
+        el("span", { className: "hint" }, moneyText),
+      ),
+    ),
+    el("progress", {
+      className: `meter-progress${hot ? " hot" : ""}`,
+      max: "100",
+      value: String(pct === null ? 0 : pct),
+      "aria-label": `${label}: ${pct === null ? "未读取" : pct.toFixed(1) + "%"}`,
+    }),
+    resetDate ? el("span", { className: "hint" }, resetDate) : null,
+  );
+}
+
+function renderOverview() {
+  const data = state.overview;
+  if (!data) return;
+
+  $("app-version").textContent = `v${data.version}`;
+  const counts = data.pool.counts;
+  const chip = $("pool-health-chip");
+  if (counts.total === 0) {
+    chip.className = "chip chip-warn";
+    chip.textContent = "未配置账号";
+  } else if (counts.healthy > 0) {
+    chip.className = "chip chip-success";
+    chip.textContent = `${counts.healthy}/${counts.enabled} 账号健康`;
+  } else {
+    chip.className = "chip chip-danger";
+    chip.textContent = `${counts.coolingDown} 冷却中`;
+  }
+
+  const grid = $("overview-stats");
+  clearNode(grid);
+
+  const aggVibe = data.pool.aggregatedBudget?.vibe;
+  const aggCur = data.pool.aggregatedBudget?.currency || "USD";
+  const u24 = data.usage24h;
+  const u7 = data.usage7d;
+  const hit24 = `${Math.round((u24.cacheHitRate || 0) * 100)}%`;
+
+  grid.append(
+    el(
+      "div",
+      { className: "stat-tile" },
+      el("span", { className: "stat-label" }, "账号池状态"),
+      el("span", { className: "stat-value" }, `${counts.healthy} / ${counts.total}`),
+      el("span", { className: "hint" }, `${counts.enabled} 已启用 · 当前并发 ${counts.inFlight || 0} · ${counts.coolingDown} 冷却中`),
+    ),
+    el(
+      "div",
+      { className: "stat-tile" },
+      el("span", { className: "stat-label" }, "聚合 Vibe Code 额度"),
+      el("span", { className: "stat-value" }, aggVibe ? `${aggVibe.percent.toFixed(1)}%` : "—"),
+      el(
+        "span",
+        { className: "hint" },
+        aggVibe ? `${formatMoney(aggVibe.used, aggCur)} / ${formatMoney(aggVibe.total, aggCur)}` : "点击刷新额度读取",
+      ),
+    ),
+    el(
+      "div",
+      { className: "stat-tile" },
+      el("span", { className: "stat-label" }, "24 小时流量"),
+      el("span", { className: "stat-value" }, formatTokens(u24.totalTokens)),
+      el("span", { className: "hint" }, `${u24.requests} 次请求 · 缓存命中 ${hit24}`),
+    ),
+    el(
+      "div",
+      { className: "stat-tile" },
+      el("span", { className: "stat-label" }, "近 7 天估算花费"),
+      el("span", { className: "stat-value" }, `≈${formatCost(u7.costUsd)}`),
+      el("span", { className: "hint" }, `${u7.requests} 次请求 · 均耗 ${u7.avgLatencyMs}ms`),
+    ),
+  );
+}
+
+function renderAccounts() {
+  const grid = $("accounts-grid");
+  clearNode(grid);
+
+  if (state.accounts.length === 0) {
+    grid.append(
+      el(
+        "div",
+        { className: "card empty-state" },
+        el("p", null, "账号池为空。请点击上方「Mistral 浏览器登录 (PKCE)」或「手动添加账号」绑定您的第一个 Mistral 账号。"),
+      ),
+    );
+    return;
+  }
+
+  for (const acc of state.accounts) {
+    const now = Date.now();
+    const cooling = acc.effectiveCooldownUntil > now;
+    const bucketCooling = (acc.vibeCooldownUntil || 0) > now || (acc.apiCooldownUntil || 0) > now;
+    const statusChip = !acc.enabled
+      ? el("span", { className: "chip chip-neutral" }, "已停用")
+      : cooling
+        ? el("span", { className: "chip chip-danger" }, `冷却中 · ${formatCountdown(acc.effectiveCooldownUntil)}`)
+        : el("span", { className: "chip chip-success" }, "健康");
+
+    const mode = state.settings?.budgetFallbackMode || "vibe_then_api";
+    const bucketChip =
+      !acc.enabled || cooling
+        ? null
+        : acc.activeBucket === "api" && mode === "vibe_then_api"
+          ? el("span", { className: "chip chip-warn" }, "已自动切至 Studio/API")
+          : acc.activeBucket === "vibe"
+            ? el("span", { className: "chip chip-neutral" }, "当前: Vibe Code")
+            : acc.activeBucket === "api"
+              ? el("span", { className: "chip chip-neutral" }, "当前: Studio/API")
+              : el("span", { className: "chip chip-danger" }, "双额度已满");
+
+    const softCap = Number(state.settings?.maxConcurrentPerAccount) || 0;
+    const inFlight = Number(acc.inFlight) || 0;
+    const busy = softCap > 0 && inFlight >= softCap;
+    const concurrencyChip = !acc.enabled
+      ? null
+      : el(
+          "span",
+          {
+            className: `chip tabular ${busy ? "chip-warn" : inFlight > 0 ? "chip-success" : "chip-neutral"}`,
+            title: softCap > 0 ? `当前在途并发 ${inFlight} / 软上限 ${softCap}` : `当前在途并发 ${inFlight}`,
+          },
+          softCap > 0 ? `并发 ${inFlight}/${softCap}` : `并发 ${inFlight}`,
+        );
+
+    const card = el(
+      "article",
+      { className: `card account-card${acc.enabled ? "" : " disabled"}` },
+      el(
+        "div",
+        { className: "account-head" },
+        el(
+          "div",
+          { className: "stack-sm" },
+          el(
+            "div",
+            { className: "account-title-row" },
+            el("span", { className: "account-name" }, acc.name),
+            statusChip,
+            concurrencyChip,
+            bucketChip,
+            acc.plan ? el("span", { className: "chip chip-neutral" }, acc.plan) : null,
+          ),
+          el(
+            "div",
+            { className: "account-meta" },
+            el("span", { className: "mono" }, `Key: ${acc.apiKeyHint || "—"}`),
+            acc.hasStudioKey ? el("span", { className: "mono" }, `Studio: ${acc.studioKeyHint}`) : null,
+            el("span", null, `优先级 ${acc.priority}`),
+            el(
+              "span",
+              null,
+              acc.servedModels.length > 0 ? `已发现 ${acc.servedModels.length} 个模型` : "未同步模型",
+            ),
+          ),
+        ),
+        el(
+          "label",
+          { className: "choice-row", title: "启用或停用该账号" },
+          el("input", {
+            type: "checkbox",
+            checked: acc.enabled,
+            onChange: async (e) => {
+              try {
+                await api(`/api/accounts/${encodeURIComponent(acc.id)}`, {
+                  method: "PATCH",
+                  body: JSON.stringify({ enabled: e.target.checked }),
+                });
+                await loadOverviewAndAccounts();
+                showBanner(`账号「${acc.name}」已${e.target.checked ? "启用" : "停用"}。`);
+              } catch (err) {
+                e.target.checked = !e.target.checked;
+                showBanner(err.message, "error");
+              }
+            },
+          }),
+          el("span", { className: "hint" }, "启用"),
+        ),
+      ),
+      buildMeter("Vibe Code 额度", acc.vibe, Boolean(acc.budgetError)),
+      buildMeter("Studio / API 额度", acc.apiMeter, Boolean(acc.budgetError)),
+      acc.budgetError ? el("div", { className: "field-error" }, `额度读取错误: ${acc.budgetError}`) : null,
+      acc.lastError
+        ? el("div", { className: "hint" }, `最近上游异常 (${acc.cooldownReason || "ERROR"}): ${acc.lastError}`)
+        : null,
+      el(
+        "div",
+        { className: "account-actions" },
+        el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-sm",
+            onClick: async (e) => {
+              e.target.disabled = true;
+              try {
+                await api(`/api/accounts/${encodeURIComponent(acc.id)}/refresh-budget`, { method: "POST" });
+                await loadOverviewAndAccounts();
+                showBanner(`已刷新「${acc.name}」额度。`);
+              } catch (err) {
+                showBanner(err.message, "error");
+              } finally {
+                e.target.disabled = false;
+              }
+            },
+          },
+          "刷新额度",
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-sm",
+            onClick: async (e) => {
+              e.target.disabled = true;
+              try {
+                const res = await api(`/api/accounts/${encodeURIComponent(acc.id)}/discover`, { method: "POST" });
+                await loadOverviewAndAccounts();
+                showBanner(`「${acc.name}」同步完成：支持 ${res.servedCount} 个模型，新增 ${res.discoveredCount} 个。`);
+              } catch (err) {
+                showBanner(err.message, "error");
+              } finally {
+                e.target.disabled = false;
+              }
+            },
+          },
+          "同步模型",
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-sm",
+            onClick: () => openPkceDialog(acc.id, acc.name),
+          },
+          "PKCE 续签",
+        ),
+        cooling || bucketCooling
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "btn btn-sm",
+                onClick: async () => {
+                  try {
+                    await api(`/api/accounts/${encodeURIComponent(acc.id)}/clear-cooldown`, { method: "POST" });
+                    await loadOverviewAndAccounts();
+                    showBanner(`已解除「${acc.name}」的冷却状态。`);
+                  } catch (err) {
+                    showBanner(err.message, "error");
+                  }
+                },
+              },
+              "解除冷却",
+            )
+          : null,
+        el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-sm",
+            onClick: () => openAccountDialog(acc),
+          },
+          "编辑",
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-sm btn-ghost",
+            onClick: async () => {
+              const ok = await confirmAction(
+                `删除账号「${acc.name}」？`,
+                "删除后将从账号池移除该账号及其加密存储的密钥，历史请求统计日志仍会保留。",
+              );
+              if (!ok) return;
+              try {
+                await api(`/api/accounts/${encodeURIComponent(acc.id)}`, { method: "DELETE" });
+                await loadOverviewAndAccounts();
+                showBanner(`已删除账号「${acc.name}」。`);
+              } catch (err) {
+                showBanner(err.message, "error");
+              }
+            },
+          },
+          "删除",
+        ),
+      ),
+    );
+
+    grid.append(card);
+  }
+}
+
+async function loadOverviewAndAccounts() {
+  try {
+    const data = await api("/api/overview");
+    state.overview = data;
+    state.accounts = data.pool.accounts || [];
+    state.settings = data.settings;
+    renderOverview();
+    renderAccounts();
+  } catch (err) {
+    showBanner(err.message, "error");
+  }
+}
+
+/* --- Account Add/Edit Modal ---------------------------------------------- */
+
+function openAccountDialog(existing = null) {
+  const dlg = $("account-dialog");
+  const isEdit = Boolean(existing);
+  $("account-dialog-title").textContent = isEdit ? `编辑账号：${existing.name}` : "手动添加 Mistral 账号";
+  $("acc-id").value = isEdit ? existing.id : "";
+  $("acc-name").value = isEdit ? existing.name : "";
+  $("acc-apiKey").value = "";
+  $("acc-apiKey").required = !isEdit;
+  $("acc-apiKey").placeholder = isEdit ? "留空表示保持原 Key 不变" : "msk-…";
+  $("acc-key-req").hidden = isEdit;
+  $("acc-studioKey").value = "";
+  $("acc-studioKey").placeholder = isEdit && existing.hasStudioKey ? "已配置（输入新值覆盖，留空不变）" : "可选：用于额度与模型查询";
+  $("acc-baseURL").value = isEdit ? existing.baseURL : state.settings?.defaultBaseURL || "https://api.mistral.ai/v1";
+  $("acc-priority").value = String(isEdit ? existing.priority : 100);
+  $("acc-form-error").textContent = "";
+  dlg.showModal();
+}
+
+async function handleAccountFormSubmit(e) {
+  e.preventDefault();
+  const form = e.currentTarget;
+  const errNode = $("acc-form-error");
+  errNode.textContent = "";
+
+  if (!form.checkValidity()) {
+    form.reportValidity();
+    return;
+  }
+
+  const id = $("acc-id").value.trim();
+  const payload = {
+    name: $("acc-name").value.trim(),
+    baseURL: $("acc-baseURL").value.trim(),
+    priority: Number($("acc-priority").value) || 100,
+  };
+  const apiKey = $("acc-apiKey").value.trim();
+  const studioApiKey = $("acc-studioKey").value.trim();
+  if (apiKey) payload.apiKey = apiKey;
+  if (studioApiKey) payload.studioApiKey = studioApiKey;
+
+  const btn = $("acc-submit-btn");
+  btn.disabled = true;
+  try {
+    if (id) {
+      await api(`/api/accounts/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) });
+      showBanner(`账号「${payload.name}」已更新。`);
+    } else {
+      await api("/api/accounts", { method: "POST", body: JSON.stringify(payload) });
+      showBanner(`账号「${payload.name}」已添加到账号池。`);
+    }
+    $("account-dialog").close();
+    await loadOverviewAndAccounts();
+  } catch (err) {
+    errNode.textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* --- PKCE Modal & Safe Polling ------------------------------------------- */
+
+function stopPkcePolling() {
+  if (state.pkceAbort) {
+    state.pkceAbort.abort();
+    state.pkceAbort = null;
+  }
+}
+
+function openPkceDialog(accountId = "", accountName = "") {
+  stopPkcePolling();
+  state.pkceTargetAccountId = accountId;
+  $("pkce-dialog-title").textContent = accountId ? `PKCE 重新授权：${accountName}` : "Mistral 浏览器 PKCE 登录";
+  $("pkce-name").value = accountName || "";
+  $("pkce-name").disabled = Boolean(accountId);
+  $("pkce-setup").hidden = false;
+  $("pkce-waiting").hidden = true;
+  $("pkce-error").textContent = "";
+  $("pkce-dialog").showModal();
+}
+
+async function runPkceSignIn() {
+  const startBtn = $("pkce-start-btn");
+  startBtn.disabled = true;
+  $("pkce-error").textContent = "";
+
+  try {
+    const started = await api("/api/pkce/start", {
+      method: "POST",
+      body: JSON.stringify({
+        accountId: state.pkceTargetAccountId || undefined,
+        name: $("pkce-name").value.trim() || undefined,
+      }),
+    });
+
+    $("pkce-setup").hidden = true;
+    $("pkce-waiting").hidden = false;
+    $("pkce-url-input").value = started.signInUrl;
+    $("pkce-status-text").textContent = "已打开 Mistral 授权页，等待您在浏览器中点击同意…";
+
+    window.open(started.signInUrl, "_blank", "noopener,noreferrer,popup,width=560,height=760");
+
+    const controller = new AbortController();
+    state.pkceAbort = controller;
+    const deadline = started.expiresAt || Date.now() + 5 * 60 * 1000;
+
+    while (!controller.signal.aborted && Date.now() < deadline) {
+      await new Promise((resolve) => {
+        const t = setTimeout(resolve, 2000);
+        controller.signal.addEventListener("abort", () => {
+          clearTimeout(t);
+          resolve();
+        }, { once: true });
+      });
+      if (controller.signal.aborted) return;
+
+      const polled = await api(`/api/pkce/status?processId=${encodeURIComponent(started.processId)}`);
+      if (polled.status === "pending") continue;
+      if (polled.status === "done") {
+        stopPkcePolling();
+        $("pkce-dialog").close();
+        await loadOverviewAndAccounts();
+        showBanner(`Mistral PKCE 登录成功，账号「${polled.account?.name || ""}」已就绪。`);
+        return;
+      }
+      $("pkce-error").textContent = polled.error || `授权状态：${polled.status}`;
+      $("pkce-status-text").textContent = "授权未完成。";
+      stopPkcePolling();
+      return;
+    }
+
+    if (!controller.signal.aborted) {
+      $("pkce-error").textContent = "授权已超时，请关闭后重试。";
+    }
+  } catch (err) {
+    $("pkce-setup").hidden = false;
+    $("pkce-waiting").hidden = true;
+    showBanner(err.message, "error");
+  } finally {
+    startBtn.disabled = false;
+  }
+}
+
+/* --- Rendering: Models Tab ----------------------------------------------- */
+
+function renderModels() {
+  const tbody = $("models-tbody");
+  clearNode(tbody);
+
+  const q = state.modelFilter.trim().toLowerCase();
+  const filtered = state.models.filter(
+    (m) => !q || m.id.toLowerCase().includes(q) || (m.name || "").toLowerCase().includes(q),
+  );
+  $("model-count-label").textContent = `显示 ${filtered.length} / ${state.models.length} 个模型`;
+
+  if (filtered.length === 0) {
+    tbody.append(el("tr", null, el("td", { colSpan: 6, className: "empty-state" }, "没有匹配的模型。")));
+    return;
+  }
+
+  for (const model of filtered) {
+    const levelsText =
+      model.levels.length > 0
+        ? `${model.levels.join(" · ")}${model.defaultEffort ? ` (默认 ${model.defaultEffort})` : ""}`
+        : model.reasoning
+          ? "支持思考 (档位未知)"
+          : "无思考";
+    const capsText = `${model.vision ? "文本 + 图像" : "纯文本"} · ${Math.round((model.contextWindow || 0) / 1024)}K ctx`;
+    const coverageNode =
+      model.knownDiscoveryCount === 0
+        ? el("span", { className: "hint" }, "尚未同步")
+        : model.tierGated
+          ? el("span", { className: "chip chip-warn" }, "不在当前套餐")
+          : el(
+              "span",
+              { className: "chip chip-success", title: model.servedBy.map((a) => a.name).join(", ") },
+              `${model.servedCount} / ${model.knownDiscoveryCount} 账号可用`,
+            );
+
+    tbody.append(
+      el(
+        "tr",
+        null,
+        el(
+          "td",
+          { dataset: { label: "启用" } },
+          el("input", {
+            type: "checkbox",
+            checked: model.enabled,
+            "aria-label": `启用模型 ${model.name}`,
+            onChange: async (e) => {
+              try {
+                const res = await api(`/api/models/${encodeURIComponent(model.id)}`, {
+                  method: "PATCH",
+                  body: JSON.stringify({ enabled: e.target.checked }),
+                });
+                state.models = res.models;
+                renderModels();
+              } catch (err) {
+                e.target.checked = !e.target.checked;
+                showBanner(err.message, "error");
+              }
+            },
+          }),
+        ),
+        el(
+          "td",
+          { dataset: { label: "模型" } },
+          el(
+            "div",
+            { className: "model-cell-title" },
+            el("span", null, model.name),
+            model.discovered ? el("span", { className: "chip chip-neutral" }, "实时发现") : null,
+            model.beta ? el("span", { className: "chip chip-neutral" }, "beta") : null,
+          ),
+          el("div", { className: "mono hint" }, model.id),
+        ),
+        el("td", { dataset: { label: "思考档位" } }, levelsText),
+        el("td", { dataset: { label: "能力 / 上下文" } }, capsText),
+        el("td", { dataset: { label: "单价" }, className: "tabular" }, formatPriceLine(model.cost)),
+        el("td", { dataset: { label: "账号池覆盖" } }, coverageNode),
+      ),
+    );
+  }
+}
+
+async function loadModels() {
+  try {
+    const data = await api("/api/models");
+    state.models = data.models || [];
+    renderModels();
+  } catch (err) {
+    showBanner(err.message, "error");
+  }
+}
+
+/* --- Rendering: Usage & Cost Tab ----------------------------------------- */
+
+function renderUsage() {
+  const data = state.usage;
+  if (!data) return;
+  const t = data.totals;
+  const hitPct = `${Math.round((t.cacheHitRate || 0) * 100)}%`;
+
+  const stats = $("usage-stats");
+  clearNode(stats);
+  stats.append(
+    el(
+      "div",
+      { className: "stat-tile" },
+      el("span", { className: "stat-label" }, "总请求数"),
+      el("span", { className: "stat-value" }, String(t.requests)),
+      el("span", { className: "hint" }, `成功 ${t.successRequests} · 失败 ${t.errorRequests}`),
+    ),
+    el(
+      "div",
+      { className: "stat-tile" },
+      el("span", { className: "stat-label" }, "总 Token"),
+      el("span", { className: "stat-value" }, formatTokens(t.totalTokens)),
+      el("span", { className: "hint" }, `缓存命中率 ${hitPct}`),
+    ),
+    el(
+      "div",
+      { className: "stat-tile" },
+      el("span", { className: "stat-label" }, "缓存读取 / 输出"),
+      el("span", { className: "stat-value" }, `${formatTokens(t.cacheReadTokens)} / ${formatTokens(t.outputTokens)}`),
+      el("span", { className: "hint" }, `未缓存输入 ${formatTokens(t.inputTokens)}`),
+    ),
+    el(
+      "div",
+      { className: "stat-tile" },
+      el("span", { className: "stat-label" }, "目录价估算成本"),
+      el("span", { className: "stat-value" }, `≈${formatCost(t.costUsd)}`),
+      el(
+        "span",
+        { className: "hint" },
+        t.unpricedTokens > 0 ? `另有 ${formatTokens(t.unpricedTokens)} 未定价 Token` : `平均耗时 ${t.avgLatencyMs}ms`,
+      ),
+    ),
+  );
+
+  // By model
+  const mBody = $("usage-models-tbody");
+  clearNode(mBody);
+  if (data.byModel.length === 0) {
+    mBody.append(el("tr", null, el("td", { colSpan: 5, className: "empty-state" }, "暂无记录")));
+  } else {
+    for (const r of data.byModel) {
+      mBody.append(
+        el(
+          "tr",
+          null,
+          el("td", { dataset: { label: "模型" }, className: "mono" }, r.model),
+          el("td", { dataset: { label: "请求" }, className: "tabular" }, r.requests),
+          el("td", { dataset: { label: "总 Token" }, className: "tabular" }, formatTokens(r.totalTokens)),
+          el("td", { dataset: { label: "缓存读取" }, className: "tabular" }, formatTokens(r.cacheReadTokens)),
+          el("td", { dataset: { label: "估算成本" }, className: "tabular" }, `≈${formatCost(r.costUsd)}`),
+        ),
+      );
+    }
+  }
+
+  // By account
+  const aBody = $("usage-accounts-tbody");
+  clearNode(aBody);
+  if (data.byAccount.length === 0) {
+    aBody.append(el("tr", null, el("td", { colSpan: 4, className: "empty-state" }, "暂无记录")));
+  } else {
+    for (const r of data.byAccount) {
+      aBody.append(
+        el(
+          "tr",
+          null,
+          el("td", { dataset: { label: "账号" } }, r.accountName),
+          el("td", { dataset: { label: "成功 / 总数" }, className: "tabular" }, `${r.successRequests} / ${r.requests}`),
+          el("td", { dataset: { label: "总 Token" }, className: "tabular" }, formatTokens(r.totalTokens)),
+          el("td", { dataset: { label: "估算成本" }, className: "tabular" }, `≈${formatCost(r.costUsd)}`),
+        ),
+      );
+    }
+  }
+
+  // By session
+  const sBody = $("usage-sessions-tbody");
+  clearNode(sBody);
+  if (data.bySession.length === 0) {
+    sBody.append(el("tr", null, el("td", { colSpan: 5, className: "empty-state" }, "暂无会话统计")));
+  } else {
+    for (const r of data.bySession) {
+      sBody.append(
+        el(
+          "tr",
+          null,
+          el("td", { dataset: { label: "Session ID" }, className: "mono" }, r.sessionId),
+          el("td", { dataset: { label: "请求数" }, className: "tabular" }, r.requests),
+          el(
+            "td",
+            { dataset: { label: "输入 / 缓存 / 输出" }, className: "tabular" },
+            `${formatTokens(r.inputTokens)} / ${formatTokens(r.cacheReadTokens)} / ${formatTokens(r.outputTokens)}`,
+          ),
+          el("td", { dataset: { label: "估算成本" }, className: "tabular" }, `≈${formatCost(r.costUsd)}`),
+          el("td", { dataset: { label: "最近活跃" }, className: "hint" }, formatDateTime(r.lastAt)),
+        ),
+      );
+    }
+  }
+
+  // Recent requests
+  const rBody = $("usage-recent-tbody");
+  clearNode(rBody);
+  if (data.recent.length === 0) {
+    rBody.append(el("tr", null, el("td", { colSpan: 7, className: "empty-state" }, "暂无请求明细")));
+  } else {
+    for (const r of data.recent) {
+      const ok = r.status >= 200 && r.status < 300;
+      rBody.append(
+        el(
+          "tr",
+          null,
+          el("td", { dataset: { label: "时间" }, className: "hint tabular" }, formatDateTime(r.createdAt)),
+          el(
+            "td",
+            { dataset: { label: "状态" } },
+            el("span", { className: `chip ${ok ? "chip-success" : "chip-danger"}`, title: r.error || "" }, String(r.status)),
+          ),
+          el("td", { dataset: { label: "账号" } }, r.accountName || "—"),
+          el(
+            "td",
+            { dataset: { label: "模型" } },
+            el("span", { className: "mono" }, r.model),
+            r.stream ? el("span", { className: "hint" }, " · stream") : null,
+            r.error ? el("div", { className: "field-error" }, r.error.slice(0, 120)) : null,
+          ),
+          el("td", { dataset: { label: "耗时" }, className: "tabular" }, `${r.latencyMs}ms`),
+          el(
+            "td",
+            { dataset: { label: "Token" }, className: "tabular" },
+            `${formatTokens(r.totalTokens)}${r.cacheReadTokens > 0 ? ` (${formatTokens(r.cacheReadTokens)})` : ""}`,
+          ),
+          el("td", { dataset: { label: "成本" }, className: "tabular" }, `≈${formatCost(r.costUsd)}`),
+        ),
+      );
+    }
+  }
+}
+
+async function loadUsage() {
+  try {
+    state.usage = await api(`/api/usage?range=${encodeURIComponent(state.usageRange)}&limit=60`);
+    renderUsage();
+  } catch (err) {
+    showBanner(err.message, "error");
+  }
+}
+
+/* --- Rendering: Gateway Keys & Settings Tab ------------------------------ */
+
+function renderConnectSnippet() {
+  const base = `${window.location.origin}/v1`;
+  $("connect-snippet").textContent = [
+    `# OpenAI-compatible Base URL: ${base}`,
+    `curl ${base}/chat/completions \\`,
+    `  -H "Authorization: Bearer <YOUR_GATEWAY_API_KEY>" \\`,
+    `  -H "Content-Type: application/json" \\`,
+    `  -d '{`,
+    `    "model": "deepseek-v4-1-flash-1017",`,
+    `    "messages": [{"role": "user", "content": "Hello!"}],`,
+    `    "stream": true`,
+    `  }'`,
+  ].join("\n");
+}
+
+function renderProxyKeys() {
+  const meta = state.keysMeta;
+  const parts = [];
+  if (meta.staticKeyCount > 0) parts.push(`另有 ${meta.staticKeyCount} 个通过环境变量 PROXY_API_KEYS 配置的静态 Key`);
+  if (meta.allowUnauthenticatedProxy) parts.push("当前允许无鉴权调用 (ALLOW_UNAUTHENTICATED_PROXY=true)");
+  $("keys-summary-hint").textContent =
+    parts.length > 0
+      ? `客户端通过 Authorization: Bearer <key> 调用 /v1/* · ${parts.join(" · ")}`
+      : "客户端调用 /v1/* 接口时需携带下方生成的 Bearer API Key。";
+
+  const tbody = $("keys-tbody");
+  clearNode(tbody);
+  if (state.keys.length === 0) {
+    tbody.append(el("tr", null, el("td", { colSpan: 5, className: "empty-state" }, "尚未生成网关 API Key。")));
+    return;
+  }
+
+  for (const key of state.keys) {
+    const revealed = state.revealedKeyIds.has(key.id) && key.canCopy;
+    tbody.append(
+      el(
+        "tr",
+        null,
+        el("td", { dataset: { label: "名称" } }, key.name),
+        el(
+          "td",
+          { dataset: { label: "API Key" }, className: "mono" },
+          revealed ? key.secret : key.keyPrefix,
+        ),
+        el(
+          "td",
+          { dataset: { label: "状态" } },
+          el("span", { className: `chip ${key.enabled ? "chip-success" : "chip-neutral"}` }, key.enabled ? "启用" : "停用"),
+        ),
+        el("td", { dataset: { label: "最近使用" }, className: "hint" }, formatDateTime(key.lastUsedAt)),
+        el(
+          "td",
+          { dataset: { label: "操作" } },
+          el(
+            "div",
+            { className: "btn-row" },
+            key.canCopy
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "btn btn-sm",
+                    onClick: () => void copyText(key.secret, `已复制 API Key「${key.name}」。`),
+                  },
+                  "复制",
+                )
+              : el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "btn btn-sm",
+                    disabled: true,
+                    title: "此 Key 生成于升级前（仅存哈希），无法恢复明文，请重新生成",
+                  },
+                  "不可复制",
+                ),
+            key.canCopy
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "btn btn-sm",
+                    "aria-pressed": String(revealed),
+                    onClick: () => {
+                      if (state.revealedKeyIds.has(key.id)) state.revealedKeyIds.delete(key.id);
+                      else state.revealedKeyIds.add(key.id);
+                      renderProxyKeys();
+                    },
+                  },
+                  revealed ? "隐藏" : "显示",
+                )
+              : null,
+            el(
+              "button",
+              {
+                type: "button",
+                className: "btn btn-sm",
+                onClick: async () => {
+                  try {
+                    const res = await api(`/api/api-keys/${encodeURIComponent(key.id)}`, {
+                      method: "PATCH",
+                      body: JSON.stringify({ enabled: !key.enabled }),
+                    });
+                    state.keys = res.keys;
+                    renderProxyKeys();
+                  } catch (err) {
+                    showBanner(err.message, "error");
+                  }
+                },
+              },
+              key.enabled ? "停用" : "启用",
+            ),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "btn btn-sm btn-ghost",
+                onClick: async () => {
+                  const ok = await confirmAction(
+                    `吊销 API Key「${key.name}」？`,
+                    "吊销后使用该 Key 的客户端将立即收到 401 鉴权错误。",
+                    "确认吊销",
+                  );
+                  if (!ok) return;
+                  try {
+                    await api(`/api/api-keys/${encodeURIComponent(key.id)}`, { method: "DELETE" });
+                    state.revealedKeyIds.delete(key.id);
+                    await loadGatewayTab();
+                    showBanner(`已吊销 API Key「${key.name}」。`);
+                  } catch (err) {
+                    showBanner(err.message, "error");
+                  }
+                },
+              },
+              "吊销",
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+function populateSettingsForm(settings) {
+  if (!settings) return;
+  const form = $("settings-form");
+  const setRadio = (name, val) => {
+    const radio = form.querySelector(`input[name="${name}"][value="${val}"]`);
+    if (radio) radio.checked = true;
+  };
+  setRadio("routingStrategy", settings.routingStrategy);
+  setRadio("defaultReasoningStrategy", settings.defaultReasoningStrategy);
+  setRadio("reasoningOutputMode", settings.reasoningOutputMode);
+  setRadio("imageCapPolicy", settings.imageCapPolicy);
+  setRadio("budgetFallbackMode", settings.budgetFallbackMode || "vibe_then_api");
+
+  $("set-stickySession").checked = settings.stickySession !== false;
+  $("set-maxConcurrentPerAccount").value = String(settings.maxConcurrentPerAccount ?? 10);
+  $("set-replayReasoning").checked = settings.replayReasoning !== false;
+  $("set-sendAffinity").checked = settings.sendAffinity !== false;
+  $("set-bypassRewrite").checked = settings.bypassRewrite === true;
+
+  $("set-imageMaxImages").value = String(settings.imageMaxImages);
+  $("set-imageCountQuantum").value = String(settings.imageCountQuantum);
+  $("set-defaultBaseURL").value = settings.defaultBaseURL;
+  $("set-callSource").value = typeof settings.callSource === "string" ? settings.callSource : "";
+  $("set-firstTokenTimeoutSec").value = String(settings.firstTokenTimeoutSec ?? 45);
+  $("set-maxFailoverAttempts").value = String(settings.maxFailoverAttempts);
+  $("set-budgetRefreshIntervalMin").value = String(settings.budgetRefreshIntervalMin);
+  $("set-logRetentionDays").value = String(settings.logRetentionDays ?? 7);
+}
+
+async function loadGatewayTab() {
+  try {
+    const [keysData, settingsData] = await Promise.all([api("/api/api-keys"), api("/api/settings")]);
+    state.keys = keysData.keys || [];
+    state.keysMeta = {
+      staticKeyCount: keysData.staticKeyCount || 0,
+      allowUnauthenticatedProxy: keysData.allowUnauthenticatedProxy === true,
+    };
+    state.settings = settingsData.settings;
+    renderProxyKeys();
+    populateSettingsForm(state.settings);
+  } catch (err) {
+    showBanner(err.message, "error");
+  }
+}
+
+/* --- Boot & Event Wiring ------------------------------------------------- */
+
+async function copyText(text, successMsg) {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      showBanner(successMsg);
+      return;
+    }
+  } catch {
+    // Fall through to execCommand fallback (e.g. non-HTTPS remote IP deployment)
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.className = "visually-hidden";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    if (ok) {
+      showBanner(successMsg);
+      return;
+    }
+  } catch {
+    // Fall through to error banner
+  }
+  showBanner("浏览器阻止了自动复制，请点击「显示」后手动选择复制。", "error");
+}
+
+function wireEvents() {
+  installDialogFallbacks();
+  installSecretToggles();
+
+  $("banner-close").addEventListener("click", hideBanner);
+
+  // Login form
+  $("login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = $("admin-token-input");
+    const errNode = $("login-error");
+    errNode.textContent = "";
+    const token = input.value.trim();
+    if (!token) {
+      input.setAttribute("aria-invalid", "true");
+      errNode.textContent = "请输入管理员 Token。";
+      input.focus();
+      return;
+    }
+    input.removeAttribute("aria-invalid");
+    const btn = $("login-submit");
+    btn.disabled = true;
+    try {
+      await api("/api/auth/login", { method: "POST", body: JSON.stringify({ token }) });
+      input.value = "";
+      enterAppView();
+      switchTab("accounts");
+    } catch (err) {
+      input.setAttribute("aria-invalid", "true");
+      errNode.textContent = err.message;
+      input.focus();
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("logout-btn").addEventListener("click", async () => {
+    stopPkcePolling();
+    try {
+      await api("/api/auth/logout", { method: "POST" });
+    } catch {
+      // Ignore
+    }
+    enterLoginView();
+  });
+
+  // Tabs
+  for (const btn of document.querySelectorAll(".tab-btn")) {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  }
+
+  // Accounts actions
+  $("btn-manual-add").addEventListener("click", () => openAccountDialog(null));
+  $("btn-batch-import").addEventListener("click", () => {
+    $("batch-import-text").value = "";
+    $("batch-import-priority").value = "100";
+    $("batch-import-error").textContent = "";
+    $("batch-import-dialog").showModal();
+  });
+  $("btn-pkce-add").addEventListener("click", () => openPkceDialog("", ""));
+  $("account-form").addEventListener("submit", handleAccountFormSubmit);
+  $("batch-import-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errNode = $("batch-import-error");
+    errNode.textContent = "";
+    const text = $("batch-import-text").value.trim();
+    if (!text) {
+      errNode.textContent = "请粘贴至少一行账号信息。";
+      $("batch-import-text").focus();
+      return;
+    }
+    const priority = Number($("batch-import-priority").value) || 100;
+    const btn = $("batch-import-submit");
+    btn.disabled = true;
+    btn.textContent = "正在导入并同步…";
+    try {
+      const res = await api("/api/accounts/batch-import", {
+        method: "POST",
+        body: JSON.stringify({ text, priority }),
+      });
+      $("batch-import-dialog").close();
+      await loadOverviewAndAccounts();
+      const c = res.counts || { imported: 0, skipped: 0, failed: 0 };
+      const msg = `批量导入完成：成功 ${c.imported} 个，跳过重复 ${c.skipped} 个${c.failed > 0 ? `，失败 ${c.failed} 个` : ""}。`;
+      showBanner(msg, c.imported === 0 && c.failed > 0 ? "error" : "success");
+    } catch (err) {
+      errNode.textContent = err.message;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "开始导入";
+    }
+  });
+
+  $("btn-refresh-budgets").addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    try {
+      await api("/api/accounts/refresh-all-budgets", { method: "POST" });
+      await loadOverviewAndAccounts();
+      showBanner("已刷新全部启用账号的额度信息。");
+    } catch (err) {
+      showBanner(err.message, "error");
+    } finally {
+      e.target.disabled = false;
+    }
+  });
+
+  // PKCE dialog controls
+  const closePkce = () => {
+    stopPkcePolling();
+    const dlg = $("pkce-dialog");
+    if (dlg.open) dlg.close();
+  };
+  $("pkce-close-x").addEventListener("click", closePkce);
+  $("pkce-cancel-setup").addEventListener("click", closePkce);
+  $("pkce-stop-btn").addEventListener("click", closePkce);
+  $("pkce-dialog").addEventListener("close", stopPkcePolling);
+  $("pkce-start-btn").addEventListener("click", () => void runPkceSignIn());
+  $("pkce-open-link").addEventListener("click", () => {
+    const href = $("pkce-url-input").value;
+    if (href) window.open(href, "_blank", "noopener,noreferrer");
+  });
+  $("pkce-copy-link").addEventListener("click", () => {
+    const href = $("pkce-url-input").value;
+    if (href) void copyText(href, "已复制 Mistral 授权链接。");
+  });
+
+  // Models tab
+  $("model-search-form").addEventListener("submit", (e) => e.preventDefault());
+  $("model-search-input").addEventListener("input", (e) => {
+    state.modelFilter = e.target.value;
+    renderModels();
+  });
+  $("btn-discover-models").addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    try {
+      const res = await api("/api/models/discover", { method: "POST" });
+      state.models = res.models || [];
+      renderModels();
+      const okCount = (res.results || []).filter((r) => r.ok).length;
+      showBanner(`已完成 ${okCount}/${(res.results || []).length} 个账号的模型目录同步。`);
+    } catch (err) {
+      showBanner(err.message, "error");
+    } finally {
+      e.target.disabled = false;
+    }
+  });
+
+  // Usage tab
+  for (const btn of document.querySelectorAll("#usage-range-group .seg-btn")) {
+    btn.addEventListener("click", () => {
+      state.usageRange = btn.dataset.range;
+      for (const b of document.querySelectorAll("#usage-range-group .seg-btn")) {
+        b.setAttribute("aria-pressed", String(b === btn));
+      }
+      void loadUsage();
+    });
+  }
+  $("btn-refresh-usage").addEventListener("click", () => void loadUsage());
+
+  // Gateway tab
+  $("btn-copy-curl").addEventListener("click", () => {
+    void copyText($("connect-snippet").textContent, "已复制接入 curl 示例。");
+  });
+
+  $("create-key-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = $("new-key-name");
+    const name = input.value.trim();
+    if (!name) {
+      input.focus();
+      return;
+    }
+    try {
+      const res = await api("/api/api-keys", { method: "POST", body: JSON.stringify({ name }) });
+      input.value = "";
+      $("created-key-value").value = res.plaintext;
+      $("key-created-dialog").showModal();
+      await loadGatewayTab();
+    } catch (err) {
+      showBanner(err.message, "error");
+    }
+  });
+
+  $("btn-copy-created-key").addEventListener("click", () => {
+    void copyText($("created-key-value").value, "已复制网关 API Key。");
+  });
+
+  $("settings-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    if (!form.checkValidity()) {
+      form.reportValidity();
+      return;
+    }
+    const fd = new FormData(form);
+    const payload = {
+      routingStrategy: String(fd.get("routingStrategy") || "smart"),
+      stickySession: $("set-stickySession").checked,
+      maxConcurrentPerAccount: Number(fd.get("maxConcurrentPerAccount")),
+      firstTokenTimeoutSec: Number(fd.get("firstTokenTimeoutSec")),
+      logRetentionDays: Number(fd.get("logRetentionDays")),
+      defaultReasoningStrategy: String(fd.get("defaultReasoningStrategy") || "high"),
+      reasoningOutputMode: String(fd.get("reasoningOutputMode") || "reasoning_content"),
+      replayReasoning: $("set-replayReasoning").checked,
+      imageCapPolicy: String(fd.get("imageCapPolicy") || "offload"),
+      imageMaxImages: Number(fd.get("imageMaxImages")) || 20,
+      imageCountQuantum: Number(fd.get("imageCountQuantum")) || 4,
+      sendAffinity: $("set-sendAffinity").checked,
+      bypassRewrite: $("set-bypassRewrite").checked,
+      defaultBaseURL: String(fd.get("defaultBaseURL") || "").trim(),
+      budgetFallbackMode: String(fd.get("budgetFallbackMode") || "vibe_then_api"),
+      callSource: String(fd.get("callSource") || "").trim(),
+      maxFailoverAttempts: Number(fd.get("maxFailoverAttempts")) || 3,
+      budgetRefreshIntervalMin: Number(fd.get("budgetRefreshIntervalMin")),
+    };
+    const btn = $("btn-save-settings");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/settings", { method: "PATCH", body: JSON.stringify(payload) });
+      state.settings = res.settings;
+      populateSettingsForm(state.settings);
+      showBanner("网关设置已保存并立即生效。");
+    } catch (err) {
+      showBanner(err.message, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+async function boot() {
+  wireEvents();
+  try {
+    const status = await api("/api/auth/status");
+    if (status.authenticated) {
+      enterAppView();
+      switchTab("accounts");
+    } else {
+      enterLoginView();
+    }
+  } catch {
+    enterLoginView();
+  }
+}
+
+void boot();

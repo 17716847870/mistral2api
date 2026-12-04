@@ -1,0 +1,774 @@
+import { discoverModelsFromAccount, RETIRED_MODEL_IDS } from "./catalogue.js";
+import { ATTRIBUTION_UA, DEFAULT_BASE_URL } from "./config.js";
+
+const BILLING_SUBSCRIPTION_PATH = "billing/subscription";
+const BILLING_BUDGET_PATH = "billing/budget";
+const SESSION_AFFINITY_TTL_MS = 2 * 60 * 60 * 1000;
+const SESSION_AFFINITY_MAX = 2000;
+
+function headerValue(headers, name) {
+  if (!headers) return undefined;
+  if (typeof headers.get === "function") {
+    const val = headers.get(name);
+    if (val !== null && val !== undefined) return val;
+  }
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target) return v;
+  }
+  return undefined;
+}
+
+function resetInstant(value) {
+  if (value === undefined || value === null) return undefined;
+  const text = String(value).trim();
+  if (text.length === 0) return undefined;
+  const num = Number(text);
+  if (Number.isFinite(num) && num >= 0) {
+    return num > 1e7 ? num * 1000 : Date.now() + num * 1000;
+  }
+  const parsedDate = Date.parse(text);
+  if (Number.isFinite(parsedDate) && parsedDate > Date.now()) {
+    return parsedDate;
+  }
+  return undefined;
+}
+
+function parseNum(value) {
+  if (value === undefined || value === null) return undefined;
+  const text = String(value).trim();
+  if (text.length === 0) return undefined;
+  const n = Number(text);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function readLimitPair(headers, limitName, remainingName, resetName, altLimit, altRemaining, altReset) {
+  const limit = headerValue(headers, limitName) ?? headerValue(headers, altLimit);
+  const remaining = headerValue(headers, remainingName) ?? headerValue(headers, altRemaining);
+  const reset = headerValue(headers, resetName) ?? headerValue(headers, altReset);
+  if (limit === undefined && remaining === undefined && reset === undefined) return undefined;
+  return {
+    limit: parseNum(limit),
+    remaining: parseNum(remaining),
+    resetAt: resetInstant(reset),
+  };
+}
+
+export function meterOf(budget) {
+  if (!budget || typeof budget !== "object") return null;
+  const percent = typeof budget.usage_percentage === "number" ? budget.usage_percentage : undefined;
+  const total = typeof budget.initial_budget === "number" ? budget.initial_budget : undefined;
+  return {
+    percent,
+    total,
+    used: percent === undefined || total === undefined ? undefined : (percent / 100) * total,
+    currency: typeof budget.currency === "string" ? budget.currency : "USD",
+    resetAt: typeof budget.reset_at === "string" ? budget.reset_at : undefined,
+    paygEnabled: budget.payg_enabled === true,
+  };
+}
+
+async function fetchJson(url, headers = {}, timeoutMs = 15000) {
+  const response = await fetch(url, {
+    method: "GET",
+    redirect: "error",
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: {
+      accept: "application/json",
+      "user-agent": ATTRIBUTION_UA,
+      ...headers,
+    },
+  });
+  const text = await response.text();
+  let payload;
+  try {
+    payload = text.length > 0 ? JSON.parse(text) : {};
+  } catch {
+    payload = { raw: text.slice(0, 200) };
+  }
+  return { status: response.status, ok: response.ok, payload, headers: response.headers };
+}
+
+function modelAliases(modelId) {
+  const set = new Set([modelId]);
+  if (RETIRED_MODEL_IDS[modelId]) set.add(RETIRED_MODEL_IDS[modelId]);
+  for (const [alias, canonical] of Object.entries(RETIRED_MODEL_IDS)) {
+    if (canonical === modelId) set.add(alias);
+  }
+  return [...set];
+}
+
+export class AccountPool {
+  constructor(config, store) {
+    this.config = config;
+    this.store = store;
+    this.limitsByAccount = new Map();
+    this.bucketCooldowns = new Map();
+    this.transientStreak = new Map();
+    this.inFlightByAccount = new Map();
+    this.sessionAffinity = new Map();
+    this.rrCursor = 0;
+    this.refreshTimer = null;
+    this.pruneTimer = null;
+    this.initialPruneTimer = null;
+  }
+
+  startBackgroundRefresh() {
+    this.stopBackgroundRefresh();
+    const settings = this.store.getSettings();
+    const minutes = settings.budgetRefreshIntervalMin;
+    if (Number.isFinite(minutes) && minutes > 0) {
+      this.refreshTimer = setInterval(() => {
+        this.refreshAllBudgets().catch(() => {});
+      }, minutes * 60 * 1000);
+      if (typeof this.refreshTimer.unref === "function") this.refreshTimer.unref();
+    }
+    this.#scheduleLogPruning();
+  }
+
+  #scheduleLogPruning() {
+    const runPrune = () => {
+      try {
+        const s = this.store.getSettings();
+        if (s.logRetentionDays > 0 && typeof this.store.pruneRequestLogs === "function") {
+          this.store.pruneRequestLogs({ retentionDays: s.logRetentionDays });
+        }
+      } catch {
+        // Best effort background housekeeping
+      }
+    };
+    this.initialPruneTimer = setTimeout(runPrune, 10_000);
+    if (typeof this.initialPruneTimer.unref === "function") this.initialPruneTimer.unref();
+    this.pruneTimer = setInterval(runPrune, 60 * 60 * 1000);
+    if (typeof this.pruneTimer.unref === "function") this.pruneTimer.unref();
+  }
+
+  stopBackgroundRefresh() {
+    if (this.refreshTimer) {
+      clearInterval(this.refreshTimer);
+      this.refreshTimer = null;
+    }
+    if (this.pruneTimer) {
+      clearInterval(this.pruneTimer);
+      this.pruneTimer = null;
+    }
+    if (this.initialPruneTimer) {
+      clearTimeout(this.initialPruneTimer);
+      this.initialPruneTimer = null;
+    }
+  }
+
+  acquireAccount(accountId) {
+    if (!accountId) return 0;
+    const next = (this.inFlightByAccount.get(accountId) || 0) + 1;
+    this.inFlightByAccount.set(accountId, next);
+    return next;
+  }
+
+  releaseAccount(accountId) {
+    if (!accountId) return 0;
+    const prev = this.inFlightByAccount.get(accountId) || 0;
+    if (prev <= 1) {
+      this.inFlightByAccount.delete(accountId);
+      return 0;
+    }
+    const next = prev - 1;
+    this.inFlightByAccount.set(accountId, next);
+    return next;
+  }
+
+  getAccountInFlight(accountId) {
+    return this.inFlightByAccount.get(accountId) || 0;
+  }
+
+  getTotalInFlight() {
+    let total = 0;
+    for (const count of this.inFlightByAccount.values()) total += count;
+    return total;
+  }
+
+  clearSessions() {
+    this.sessionAffinity.clear();
+  }
+
+  /**
+   * Capture RPM, TPM, and standalone Retry-After headers for one account.
+   */
+  captureLimits(accountId, headers, status = 200) {
+    if (!accountId || !headers) return;
+    const prev = this.limitsByAccount.get(accountId) ?? {
+      rpm: null,
+      tpm: null,
+      retryUntil: 0,
+      status: 200,
+      at: 0,
+    };
+    const rpm = readLimitPair(
+      headers,
+      "ratelimit-limit",
+      "ratelimit-remaining",
+      "ratelimit-reset",
+      "x-ratelimit-limit-requests",
+      "x-ratelimit-remaining-requests",
+      "x-ratelimit-reset-requests",
+    );
+    const tpm = readLimitPair(
+      headers,
+      "x-ratelimit-limit-tokens",
+      "x-ratelimit-remaining-tokens",
+      "x-ratelimit-reset-tokens",
+      "ratelimit-limit-tokens",
+      "ratelimit-remaining-tokens",
+      "ratelimit-reset-tokens",
+    );
+    // Only treat Retry-After as a rate-limit signal on HTTP 429.
+    // Cloudflare/edge 5xx responses (e.g. HTTP 520/502/503) frequently attach
+    // Retry-After: 60 even though the account is NOT rate-limited.
+    const retryAfter = status === 429 ? headerValue(headers, "retry-after") : undefined;
+    const retryUntil = resetInstant(retryAfter);
+
+    if (!rpm && !tpm && !retryUntil) return;
+
+    const next = {
+      rpm: rpm ?? prev.rpm,
+      tpm: tpm ?? prev.tpm,
+      retryUntil: status === 429 ? (retryUntil ?? prev.retryUntil) : (prev.retryUntil > Date.now() ? prev.retryUntil : 0),
+      status,
+      at: Date.now(),
+    };
+    this.limitsByAccount.set(accountId, next);
+
+    // Proactively steer traffic away from a 0-remaining account only when another
+    // enabled account is available; a sole account should not self-block on header hints.
+    if (status === 429 || this.store.listAccounts().filter((a) => a.enabled).length > 1) {
+      const exhaustedReset = this.#exhaustedResetAt(next);
+      if (exhaustedReset > Date.now()) {
+        this.store.setAccountCooldown(accountId, {
+          until: exhaustedReset,
+          reason: "RATE_LIMIT",
+          lastError: "Rate limit budget exhausted (from response headers).",
+        });
+      }
+    }
+  }
+
+  #exhaustedResetAt(limits) {
+    if (!limits) return 0;
+    const now = Date.now();
+    let maxReset = 0;
+    if (limits.retryUntil > now) maxReset = Math.max(maxReset, limits.retryUntil);
+    for (const bucket of [limits.rpm, limits.tpm]) {
+      if (bucket && bucket.remaining !== undefined && bucket.remaining <= 0 && Number.isFinite(bucket.resetAt) && bucket.resetAt > now) {
+        maxReset = Math.max(maxReset, bucket.resetAt);
+      }
+    }
+    return maxReset;
+  }
+
+  getAccountLimits(accountId) {
+    return this.limitsByAccount.get(accountId) ?? null;
+  }
+
+  clearBucketCooldowns(accountId) {
+    this.bucketCooldowns.delete(accountId);
+    this.transientStreak.delete(accountId);
+  }
+
+  recordAccountSuccess(accountId) {
+    if (!accountId) return;
+    this.transientStreak.delete(accountId);
+  }
+
+  #getBucketCooldownUntil(accountId, bucket) {
+    const entry = this.bucketCooldowns.get(accountId);
+    if (!entry) return 0;
+    return bucket === "api" ? entry.apiUntil || 0 : entry.vibeUntil || 0;
+  }
+
+  #setBucketCooldown(accountId, bucket, until) {
+    const prev = this.bucketCooldowns.get(accountId) ?? { vibeUntil: 0, apiUntil: 0 };
+    if (bucket === "api") prev.apiUntil = Math.max(prev.apiUntil || 0, until);
+    else prev.vibeUntil = Math.max(prev.vibeUntil || 0, until);
+    this.bucketCooldowns.set(accountId, prev);
+  }
+
+  #isBucketSnapshotExhausted(acc, bucket) {
+    if (bucket === "api") {
+      const pct = acc.apiMeter?.percent;
+      if (typeof pct !== "number") return false;
+      if (acc.apiMeter?.paygEnabled || acc.payg) return false;
+      return pct >= 99.9;
+    }
+    const pct = acc.vibe?.percent;
+    if (typeof pct !== "number") return false;
+    if (acc.vibe?.paygEnabled || acc.vibePayg) return false;
+    return pct >= 99.9;
+  }
+
+  #bucketOrderFor(settings) {
+    if (settings.budgetFallbackMode === "vibe_only") return ["vibe"];
+    if (settings.budgetFallbackMode === "api_only") return ["api"];
+    return ["vibe", "api"];
+  }
+
+  pinSession(sessionId, accountId) {
+    if (!sessionId || !accountId) return;
+    const now = Date.now();
+    if (this.sessionAffinity.size >= SESSION_AFFINITY_MAX) {
+      for (const [key, entry] of this.sessionAffinity) {
+        if (entry.expiresAt <= now) this.sessionAffinity.delete(key);
+      }
+      if (this.sessionAffinity.size >= SESSION_AFFINITY_MAX) {
+        const oldestKey = this.sessionAffinity.keys().next().value;
+        if (oldestKey !== undefined) this.sessionAffinity.delete(oldestKey);
+      }
+    }
+    this.sessionAffinity.set(sessionId, { accountId, expiresAt: now + SESSION_AFFINITY_TTL_MS });
+  }
+
+  #getPinnedAccountId(sessionId) {
+    if (!sessionId) return undefined;
+    const entry = this.sessionAffinity.get(sessionId);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= Date.now()) {
+      this.sessionAffinity.delete(sessionId);
+      return undefined;
+    }
+    return entry.accountId;
+  }
+
+  /**
+   * Select an ordered list of `{ account, bucket }` candidates for a request.
+   * In `vibe_then_api` mode, Vibe Code buckets across healthy accounts are tried
+   * first, automatically switching to Studio / API buckets when Vibe is exhausted.
+   */
+  selectCandidates({ modelId = "", sessionId = "", excludeIds = new Set() } = {}) {
+    const now = Date.now();
+    const settings = this.store.getSettings();
+    const bucketOrder = this.#bucketOrderFor(settings);
+    const allAccounts = this.store.listAccounts({ includeSecrets: true });
+    const enabled = allAccounts.filter((acc) => acc.enabled && acc.apiKey && !excludeIds.has(acc.id));
+
+    if (enabled.length === 0) {
+      return { candidates: [], soonestRetryAt: 0, totalAccounts: allAccounts.length };
+    }
+
+    let soonestRetryAt = 0;
+    let blockedReason = "rate_limit";
+    const ready = [];
+    const hasSiblings = enabled.length > 1;
+    for (const acc of enabled) {
+      const limits = this.limitsByAccount.get(acc.id);
+      const headerReset = hasSiblings
+        ? this.#exhaustedResetAt(limits)
+        : (limits?.retryUntil > now ? limits.retryUntil : 0);
+      const blockedUntil = Math.max(acc.cooldownUntil || 0, headerReset);
+      if (blockedUntil > now) {
+        if (soonestRetryAt === 0 || blockedUntil < soonestRetryAt) {
+          soonestRetryAt = blockedUntil;
+          const r = String(acc.cooldownReason || "").toUpperCase();
+          if (headerReset > now || r.includes("RATE_LIMIT") || r.includes("429")) blockedReason = "rate_limit";
+          else if (r.includes("QUOTA") || r.includes("402")) blockedReason = "quota";
+          else if (r.includes("AUTH") || r.includes("401") || r.includes("403")) blockedReason = "auth";
+          else blockedReason = "server";
+        }
+        continue;
+      }
+      ready.push(acc);
+    }
+
+    if (ready.length === 0) {
+      return { candidates: [], soonestRetryAt, blockedReason, totalAccounts: allAccounts.length };
+    }
+
+    const aliases = modelId ? modelAliases(modelId) : [];
+    const servesModel = (acc) => {
+      if (aliases.length === 0) return true;
+      if (!Array.isArray(acc.servedModels) || acc.servedModels.length === 0) return true;
+      const set = new Set(acc.servedModels);
+      return aliases.some((id) => set.has(id));
+    };
+
+    const usagePctFor = (acc, bucket) => {
+      const meter = bucket === "api" ? acc.apiMeter : acc.vibe;
+      return typeof meter?.percent === "number" ? meter.percent : 50;
+    };
+
+    const rrOffset =
+      settings.routingStrategy === "round_robin" || settings.routingStrategy === "least_busy"
+        ? this.rrCursor
+        : 0;
+    if (settings.routingStrategy === "round_robin" || settings.routingStrategy === "least_busy") {
+      this.rrCursor = (this.rrCursor + 1) % 1_000_000;
+    }
+
+    const softCap = Number.isFinite(settings.maxConcurrentPerAccount) ? settings.maxConcurrentPerAccount : 0;
+    const inFlightOf = (acc) => this.getAccountInFlight(acc.id);
+    const isOverCap = (acc) => softCap > 0 && inFlightOf(acc) >= softCap;
+
+    const sortWithinTier = (group, bucket) => {
+      if (group.length <= 1) return [...group];
+      const copy = [...group];
+      if (settings.routingStrategy === "least_busy") {
+        copy.sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt);
+        const offset = rrOffset % copy.length;
+        const rotated = [...copy.slice(offset), ...copy.slice(0, offset)];
+        const rank = new Map(rotated.map((acc, idx) => [acc.id, idx]));
+        return rotated.sort(
+          (a, b) =>
+            inFlightOf(a) - inFlightOf(b) ||
+            a.priority - b.priority ||
+            usagePctFor(a, bucket) - usagePctFor(b, bucket) ||
+            (rank.get(a.id) ?? 0) - (rank.get(b.id) ?? 0),
+        );
+      }
+      if (settings.routingStrategy === "round_robin") {
+        copy.sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt);
+        const offset = rrOffset % copy.length;
+        return [...copy.slice(offset), ...copy.slice(0, offset)];
+      }
+      if (settings.routingStrategy === "lowest_usage") {
+        return copy.sort(
+          (a, b) => usagePctFor(a, bucket) - usagePctFor(b, bucket) || a.priority - b.priority || a.lastUsedAt - b.lastUsedAt,
+        );
+      }
+      return copy.sort(
+        (a, b) => a.priority - b.priority || usagePctFor(a, bucket) - usagePctFor(b, bucket) || a.lastUsedAt - b.lastUsedAt,
+      );
+    };
+
+    const sortGroup = (group, bucket) => {
+      if (group.length <= 1) return [...group];
+      if (softCap <= 0) return sortWithinTier(group, bucket);
+      const underCap = group.filter((acc) => !isOverCap(acc));
+      const overCap = group
+        .filter((acc) => isOverCap(acc))
+        .sort(
+          (a, b) =>
+            inFlightOf(a) - inFlightOf(b) ||
+            a.priority - b.priority ||
+            usagePctFor(a, bucket) - usagePctFor(b, bucket),
+        );
+      return [...sortWithinTier(underCap, bucket), ...overCap];
+    };
+
+    const pinnedId = settings.stickySession && sessionId ? this.#getPinnedAccountId(sessionId) : undefined;
+    const candidates = [];
+    const addedKeys = new Set();
+    const pushCandidate = (account, bucket) => {
+      const key = `${account.id}:${bucket}`;
+      if (addedKeys.has(key)) return;
+      addedKeys.add(key);
+      candidates.push({ account, bucket });
+    };
+
+    // Pass 1: Non-cooled-down, non-exhausted buckets in configured order (vibe -> api)
+    for (const bucket of bucketOrder) {
+      const available = [];
+      for (const acc of ready) {
+        const bCooldown = this.#getBucketCooldownUntil(acc.id, bucket);
+        if (bCooldown > now) {
+          soonestRetryAt = soonestRetryAt === 0 ? bCooldown : Math.min(soonestRetryAt, bCooldown);
+          continue;
+        }
+        if (this.#isBucketSnapshotExhausted(acc, bucket)) continue;
+        available.push(acc);
+      }
+
+      const preferred = sortGroup(available.filter((acc) => servesModel(acc)), bucket);
+      const tierFallback = sortGroup(available.filter((acc) => !servesModel(acc)), bucket);
+
+      if (pinnedId) {
+        const idx = preferred.findIndex((a) => a.id === pinnedId);
+        if (idx > 0) {
+          const pinnedAcc = preferred[idx];
+          const hasUnderCapAlternative = preferred.some((a) => a.id !== pinnedId && !isOverCap(a));
+          // Keep sticky session pinned for cache hits unless the pinned account has hit its
+          // soft concurrency cap and a less-busy healthy account is available to absorb overflow.
+          if (!isOverCap(pinnedAcc) || !hasUnderCapAlternative) {
+            preferred.splice(idx, 1);
+            preferred.unshift(pinnedAcc);
+          }
+        }
+      }
+
+      for (const acc of [...preferred, ...tierFallback]) {
+        pushCandidate(acc, bucket);
+      }
+    }
+
+    // Pass 2: If every bucket's cached snapshot looked full (e.g., stale snapshot after monthly reset)
+    // and is NOT actively cooled down at runtime, still allow a probe attempt so stale snapshots never deadlock.
+    if (candidates.length === 0) {
+      for (const bucket of bucketOrder) {
+        const nonCooled = ready.filter((acc) => this.#getBucketCooldownUntil(acc.id, bucket) <= now);
+        for (const acc of sortGroup(nonCooled, bucket)) {
+          pushCandidate(acc, bucket);
+        }
+      }
+    }
+
+    const maxAttempts = Math.min(
+      candidates.length,
+      Math.max(bucketOrder.length, settings.maxFailoverAttempts || 3),
+    );
+    return {
+      candidates: candidates.slice(0, maxAttempts),
+      soonestRetryAt,
+      blockedReason: candidates.length === 0 ? "quota" : "",
+      totalAccounts: allAccounts.length,
+    };
+  }
+
+  /**
+   * Classify an upstream failure, apply appropriate cooldown, and decide whether to failover.
+   */
+  recordAccountFailure(accountId, { status = 0, headers = null, bodyText = "", transportError = "", bucket = "vibe" } = {}) {
+    if (headers) this.captureLimits(accountId, headers, status);
+    const now = Date.now();
+    const retryAfterMs = resetInstant(headerValue(headers, "retry-after"));
+    const limits = this.limitsByAccount.get(accountId);
+    const headerReset = this.#exhaustedResetAt(limits);
+    const detail = (transportError || bodyText || `HTTP ${status}`).slice(0, 300);
+
+    // 403 tier_not_allowed: model-specific, skip other buckets on this account and try next account
+    if (status === 403 && /tier_not_allowed|"code"\s*:\s*"?1910"?/i.test(bodyText)) {
+      return { failover: true, sameAccountBucketFailover: false, reason: "403 TIER_NOT_ALLOWED", cooldownUntil: 0 };
+    }
+
+    if (status === 429) {
+      const explicitUntil = Math.max(retryAfterMs || 0, headerReset || 0);
+      const enabledCount = this.store.listAccounts().filter((a) => a.enabled).length;
+      const fallbackMs = enabledCount > 1 ? 30_000 : 10_000;
+      const until = explicitUntil > now ? explicitUntil : now + fallbackMs;
+      this.store.setAccountCooldown(accountId, { until, reason: "429 RATE_LIMIT", lastError: detail });
+      return { failover: true, sameAccountBucketFailover: false, reason: "429 RATE_LIMIT", cooldownUntil: until };
+    }
+
+    if (status === 402) {
+      const until = now + 15 * 60_000;
+      const settings = this.store.getSettings();
+      const bucketOrder = this.#bucketOrderFor(settings);
+      this.#setBucketCooldown(accountId, bucket, until);
+      // Best-effort live budget refresh so the dashboard bars reflect the exhaustion right away
+      this.refreshAccountBudget(accountId).catch(() => {});
+
+      const otherBucket = bucketOrder.find((b) => b !== bucket);
+      const canFallbackSameAccount =
+        otherBucket !== undefined && this.#getBucketCooldownUntil(accountId, otherBucket) <= now;
+
+      if (!canFallbackSameAccount) {
+        this.store.setAccountCooldown(accountId, { until, reason: "402 QUOTA_EXCEEDED", lastError: detail });
+      }
+
+      return {
+        failover: true,
+        sameAccountBucketFailover: canFallbackSameAccount,
+        reason: bucket === "vibe" ? "402 VIBE_BUDGET_EXHAUSTED" : "402 API_BUDGET_EXHAUSTED",
+        cooldownUntil: until,
+      };
+    }
+
+    if (status === 401 || status === 403) {
+      const until = now + 10 * 60_000;
+      this.store.setAccountCooldown(accountId, { until, reason: `${status} AUTH`, lastError: detail });
+      return { failover: true, sameAccountBucketFailover: false, reason: `${status} AUTH`, cooldownUntil: until };
+    }
+
+    if (status === 0 || status === 408 || status >= 500) {
+      const reason = status === 0 ? "TRANSPORT" : `${status} SERVER`;
+      const prev = this.transientStreak.get(accountId);
+      const withinWindow = prev && now - prev.lastAt <= 60_000;
+      const count = withinWindow ? prev.count + 1 : 1;
+      this.transientStreak.set(accountId, { count, lastAt: now });
+
+      // Never lock out the sole enabled account on transient network/5xx blips:
+      // one slow/dropped connection must not block healthy concurrent traffic.
+      // With multiple enabled accounts, apply a brief 15s cooldown only after >= 3
+      // consecutive transient failures without an intervening success.
+      const enabledCount = this.store.listAccounts().filter((a) => a.enabled).length;
+      let cooldownUntil = 0;
+      if (enabledCount > 1 && count >= 3) {
+        cooldownUntil = now + 15_000;
+        this.transientStreak.delete(accountId);
+        this.store.setAccountCooldown(accountId, {
+          until: cooldownUntil,
+          reason,
+          lastError: detail,
+        });
+      }
+      return {
+        failover: true,
+        sameAccountBucketFailover: false,
+        reason,
+        cooldownUntil,
+      };
+    }
+
+    // 400 / 422 / other 4xx are client request errors — do not failover or penalize the account
+    return { failover: false, sameAccountBucketFailover: false, reason: `${status} INVALID_REQUEST`, cooldownUntil: 0 };
+  }
+
+  /**
+   * Read subscription & budget meters from Mistral for one account.
+   */
+  async refreshAccountBudget(accountId) {
+    const account = this.store.getAccount(accountId, { includeSecrets: true });
+    if (!account) throw new Error("Account not found.");
+    const key = account.studioApiKey || account.apiKey;
+    if (!key) throw new Error("Account has no API key.");
+    const base = (account.baseURL || DEFAULT_BASE_URL).replace(/\/+$/, "");
+
+    const readEndpoint = async (subpath) => {
+      try {
+        const res = await fetchJson(`${base}/${subpath}`, { authorization: `Bearer ${key}` });
+        if (res.headers) this.captureLimits(account.id, res.headers, res.status);
+        if (res.ok) return res.payload;
+        return { error: `HTTP ${res.status}` };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    };
+
+    const [subscription, budget] = await Promise.all([
+      readEndpoint(BILLING_SUBSCRIPTION_PATH),
+      readEndpoint(BILLING_BUDGET_PATH),
+    ]);
+
+    const updated = this.store.updateAccountBudget(account.id, {
+      at: Date.now(),
+      plan: typeof subscription?.plan_name === "string" ? subscription.plan_name : undefined,
+      payg: subscription?.payg_enabled === true,
+      vibePayg: subscription?.vibe_payg_enabled === true,
+      vibe: meterOf(budget?.vibe_budget),
+      apiMeter: meterOf(budget?.api_budget),
+      subscriptionError: subscription?.error,
+      budgetError: budget?.error,
+    });
+
+    // Clear stale bucket cooldowns if a live read shows remaining budget (e.g. after monthly reset)
+    const entry = this.bucketCooldowns.get(account.id);
+    if (entry) {
+      if (updated.vibe && !this.#isBucketSnapshotExhausted(updated, "vibe")) entry.vibeUntil = 0;
+      if (updated.apiMeter && !this.#isBucketSnapshotExhausted(updated, "api")) entry.apiUntil = 0;
+    }
+    return updated;
+  }
+
+  async refreshAllBudgets() {
+    const accounts = this.store.listAccounts().filter((a) => a.enabled);
+    const results = await Promise.allSettled(accounts.map((a) => this.refreshAccountBudget(a.id)));
+    return results.map((res, i) => ({
+      accountId: accounts[i].id,
+      ok: res.status === "fulfilled",
+      account: res.status === "fulfilled" ? res.value : undefined,
+      error: res.status === "rejected" ? String(res.reason?.message ?? res.reason) : undefined,
+    }));
+  }
+
+  /**
+   * Discover live models from one account and persist served surface + discovered rows.
+   */
+  async discoverAccountModels(accountId) {
+    const account = this.store.getAccount(accountId, { includeSecrets: true });
+    if (!account) throw new Error("Account not found.");
+    const settings = this.store.getSettings();
+    const { discovered, servedModels } = await discoverModelsFromAccount(account, {
+      bypassRewrite: settings.bypassRewrite,
+      modelsDevUrl: this.config.modelsDevUrl,
+      onHeaders: (headers, status) => this.captureLimits(account.id, headers, status),
+    });
+    if (discovered.length > 0) this.store.upsertModels(discovered);
+    const updatedAccount = this.store.updateAccountServedModels(account.id, servedModels);
+    return {
+      account: updatedAccount,
+      discoveredCount: discovered.length,
+      servedCount: servedModels.length,
+    };
+  }
+
+  async discoverAllModels() {
+    const accounts = this.store.listAccounts().filter((a) => a.enabled);
+    const results = [];
+    for (const acc of accounts) {
+      try {
+        const res = await this.discoverAccountModels(acc.id);
+        results.push({ accountId: acc.id, accountName: acc.name, ok: true, ...res });
+      } catch (err) {
+        results.push({
+          accountId: acc.id,
+          accountName: acc.name,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return results;
+  }
+
+  /**
+   * Aggregate pool status and combined Vibe/Studio budgets for the dashboard overview.
+   */
+  getPoolSummary() {
+    const now = Date.now();
+    const accounts = this.store.listAccounts();
+    let enabled = 0;
+    let healthy = 0;
+    let coolingDown = 0;
+    let vibeUsed = 0;
+    let vibeTotal = 0;
+    let apiUsed = 0;
+    let apiTotal = 0;
+    let currency = "USD";
+
+    const settings = this.store.getSettings();
+    const bucketOrder = this.#bucketOrderFor(settings);
+    for (const acc of accounts) {
+      const limits = this.limitsByAccount.get(acc.id);
+      const blockedUntil = Math.max(acc.cooldownUntil || 0, this.#exhaustedResetAt(limits));
+      const vibeCooldownUntil = this.#getBucketCooldownUntil(acc.id, "vibe");
+      const apiCooldownUntil = this.#getBucketCooldownUntil(acc.id, "api");
+      acc.effectiveCooldownUntil = blockedUntil > now ? blockedUntil : 0;
+      acc.vibeCooldownUntil = vibeCooldownUntil > now ? vibeCooldownUntil : 0;
+      acc.apiCooldownUntil = apiCooldownUntil > now ? apiCooldownUntil : 0;
+      acc.rateLimits = limits ?? null;
+      acc.inFlight = this.getAccountInFlight(acc.id);
+
+      const vibeAvailable = acc.vibeCooldownUntil === 0 && !this.#isBucketSnapshotExhausted(acc, "vibe");
+      const apiAvailable = acc.apiCooldownUntil === 0 && !this.#isBucketSnapshotExhausted(acc, "api");
+      acc.activeBucket =
+        bucketOrder.find((b) => (b === "vibe" ? vibeAvailable : apiAvailable)) ?? "exhausted";
+
+      if (!acc.enabled) continue;
+      enabled += 1;
+      if (blockedUntil > now) coolingDown += 1;
+      else healthy += 1;
+
+      if (acc.vibe && typeof acc.vibe.used === "number" && typeof acc.vibe.total === "number") {
+        vibeUsed += acc.vibe.used;
+        vibeTotal += acc.vibe.total;
+        if (acc.vibe.currency) currency = acc.vibe.currency;
+      }
+      if (acc.apiMeter && typeof acc.apiMeter.used === "number" && typeof acc.apiMeter.total === "number") {
+        apiUsed += acc.apiMeter.used;
+        apiTotal += acc.apiMeter.total;
+      }
+    }
+
+    return {
+      accounts,
+      counts: {
+        total: accounts.length,
+        enabled,
+        healthy,
+        coolingDown,
+        inFlight: this.getTotalInFlight(),
+      },
+      aggregatedBudget: {
+        currency,
+        vibe: vibeTotal > 0 ? { used: vibeUsed, total: vibeTotal, percent: (vibeUsed / vibeTotal) * 100 } : null,
+        apiMeter: apiTotal > 0 ? { used: apiUsed, total: apiTotal, percent: (apiUsed / apiTotal) * 100 } : null,
+      },
+    };
+  }
+}
