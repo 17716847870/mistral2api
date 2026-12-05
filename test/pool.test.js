@@ -2,9 +2,16 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { loadConfig } from "../src/config.js";
 import { GatewayStore } from "../src/db.js";
-import { AccountPool } from "../src/pool.js";
+import { AccountPool, describeFetchError } from "../src/pool.js";
 
 describe("AccountPool scheduling, dual-bucket fallback, and failure handling", () => {
+  it("includes the underlying transport cause in budget fetch errors", () => {
+    const err = new TypeError("fetch failed", {
+      cause: Object.assign(new Error("Connect Timeout Error"), { code: "UND_ERR_CONNECT_TIMEOUT" }),
+    });
+    assert.equal(describeFetchError(err), "fetch failed (UND_ERR_CONNECT_TIMEOUT: Connect Timeout Error)");
+  });
+
   let store;
 
   afterEach(() => {
@@ -150,6 +157,30 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
     assert.ok(next.candidates.every((c) => c.account.id === a2.id));
   });
 
+  it("clears stale account errors and cooldown after a successful request", () => {
+    const { store, pool } = setupPool();
+    const account = store.createAccount({ name: "Recovering", apiKey: "key-recovering" });
+
+    pool.recordAccountFailure(account.id, {
+      status: 429,
+      headers: { "retry-after": "60" },
+      bodyText: '{"message":"Not enough capacity available for this request"}',
+      bucket: "vibe",
+    });
+
+    const failed = store.getAccount(account.id);
+    assert.equal(failed.cooldownReason, "429 RATE_LIMIT");
+    assert.ok(failed.cooldownUntil > Date.now());
+    assert.match(failed.lastError, /Not enough capacity/);
+
+    pool.recordAccountSuccess(account.id);
+
+    const recovered = store.getAccount(account.id);
+    assert.equal(recovered.cooldownUntil, 0);
+    assert.equal(recovered.cooldownReason, "");
+    assert.equal(recovered.lastError, "");
+  });
+
   it("does not globally cool down an account on 403 tier_not_allowed or 400 client error", () => {
     const { store, pool } = setupPool();
     const a1 = store.createAccount({ name: "Acc1", apiKey: "key-1" });
@@ -278,6 +309,45 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
     const deletedByCap = store.pruneRequestLogs({ retentionDays: 7, maxRows: 3 });
     assert.equal(deletedByCap, 2);
     assert.equal(store.getUsageSummary().totals.requests, 3);
+  });
+
+  it("reports token usage and estimated cost for every gateway API key", () => {
+    const { store } = setupPool();
+    const usedKey = store.createProxyKey({ name: "Cursor 个人" }).record;
+    const unusedKey = store.createProxyKey({ name: "备用客户端" }).record;
+
+    store.recordRequest({
+      proxyKeyId: usedKey.id,
+      model: "deepseek-v4-1-flash-1017",
+      status: 200,
+      latencyMs: 120,
+      inputTokens: 700,
+      cacheReadTokens: 300,
+      outputTokens: 200,
+      totalTokens: 1200,
+      costUsd: 0.0123,
+    });
+
+    const summary = store.getUsageSummary();
+    const used = summary.byApiKey.find((row) => row.keyId === usedKey.id);
+    const unused = summary.byApiKey.find((row) => row.keyId === unusedKey.id);
+
+    assert.ok(used);
+    assert.equal(used.name, "Cursor 个人");
+    assert.equal(used.requests, 1);
+    assert.equal(used.inputTokens, 700);
+    assert.equal(used.cacheReadTokens, 300);
+    assert.equal(used.outputTokens, 200);
+    assert.equal(used.totalTokens, 1200);
+    assert.equal(used.cacheHitRate, 0.3);
+    assert.equal(used.costUsd, 0.0123);
+    assert.ok(used.lastAt > 0);
+
+    assert.ok(unused);
+    assert.equal(unused.name, "备用客户端");
+    assert.equal(unused.requests, 0);
+    assert.equal(unused.totalTokens, 0);
+    assert.equal(unused.costUsd, 0);
   });
 
   it("returns lightweight usage totals and paginated recent request logs", () => {

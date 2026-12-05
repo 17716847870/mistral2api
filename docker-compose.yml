@@ -17,6 +17,9 @@ services:
       MISTRAL_API_KEY: "${MISTRAL_API_KEY:-}"
       MISTRAL_STUDIO_API_KEY: "${MISTRAL_STUDIO_API_KEY:-}"
       MISTRAL_BASE_URL: "${MISTRAL_BASE_URL:-https://api.mistral.ai/v1}"
+      HTTP_PROXY: "${HTTP_PROXY:-}"
+      HTTPS_PROXY: "${HTTPS_PROXY:-}"
+      NO_PROXY: "${NO_PROXY:-localhost,127.0.0.1,::1}"
       TRUST_PROXY: "${TRUST_PROXY:-false}"
     volumes:
       - ./data:/app/data

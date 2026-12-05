@@ -42,7 +42,8 @@ Mistral Vibe Gateway 是一个可独立部署的服务端网关。它在本地�
 - **多账号池与故障转移**：智能均衡、最少并发、轮询、最低额度优先；支持会话粘性和冷却恢复。
 - **双额度策略**：优先消耗 Vibe Code 额度，耗尽后自动切换到同账号的 Studio/API 额度。
 - **Mistral 协议适配**：处理 `reasoning_effort`、思考块、工具调用 ID、图片上限、前缀缓存和 `x-affinity`。
-- **实时模型与成本统计**：从账号同步模型目录，根据单价计算输入、缓存输入、输出成本，并写入 SQLite。
+- **实时模型与成本统计**：从账号同步模型目录，根据单价计算输入、缓存输入、输出成本，并写入 SQLite；支持按模型、账号、网关 API Key 和会话查看 Token 用量与估算成本。
+- **账号批量备份与恢复**：账号池支持一键导出完整 JSON，并在另一台网关批量导入；保留每个账号的 Vibe / Studio Key、Base URL、优先级和启用状态。
 - **内置 Web 控制台**：管理账号、PKCE 登录、模型、网关 API Key、路由策略、预算和请求日志。
 - **账号级流式测试**：从账号卡片选择模型直接发起流式测试，查看 HTTP 状态、首字耗时、总耗时和响应预览；测试不会触发账号冷却、自动切号或写入正式请求统计。
 - **轻量部署**：零第三方 npm 依赖，使用 Node.js 内置 `node:sqlite`，可直接运行或使用 Docker Compose。
@@ -100,7 +101,7 @@ docker compose logs -f
 
 ### 方式二：Node.js 直接运行
 
-要求 **Node.js >= 22.13**，推荐 Node.js 24 LTS。项目没有第三方 npm 依赖，不需要执行 `npm install`。
+要求 **Node.js >= 22.23.1**，推荐 Node.js 24 LTS。项目没有第三方 npm 依赖，不需要执行 `npm install`。
 
 ```sh
 cp .env.example .env
@@ -114,18 +115,38 @@ npm start
 npm run dev
 ```
 
+### 通过 HTTP(S) 代理访问 Mistral
+
+如果本机必须通过代理访问外网，请在 `.env` 中配置：
+
+```dotenv
+HTTP_PROXY=http://127.0.0.1:7897
+HTTPS_PROXY=http://127.0.0.1:7897
+NO_PROXY=localhost,127.0.0.1,::1
+```
+
+`npm start` 和 `npm run dev` 已启用 Node.js 的 `--use-env-proxy`，会在启动时读取这些变量。直接运行源码时也必须使用：
+
+```sh
+node --env-file-if-exists=.env --use-env-proxy src/server.js
+```
+
+只设置系统代理而不使用该参数时，Node.js 原生 `fetch` 不会自动走代理，账号额度和模型同步可能显示 `fetch failed`。
+
 > 如果启动时留空 `ADMIN_TOKEN`，服务会生成一个随机管理员 Token，并只在首次启动日志中打印一次。生产环境建议显式配置固定 Token。
 
 ## 首次使用
 
 1. 打开 Web 控制台并登录。
-2. 进入 **账号池**，使用 **Mistral 浏览器登录 (PKCE)** 或 **手动添加账号**。
+2. 进入 **账号池**，使用 **Mistral 浏览器登录 (PKCE)**、**手动添加账号**，或通过 **批量导入** 导入 TXT / JSON 账号列表。
 3. 如有 Studio/API Key，可一并填写，以启用 Vibe 额度耗尽后的自动回退。
 4. 进入 **模型目录**，点击 **从账号池同步模型**。
 5. 进入 **网关与设置**，创建一个 `mvg-...` 格式的网关 API Key。
 6. 将客户端的 Base URL 设置为 `http://<host>:3080/v1`，API Key 设置为刚创建的网关 Key。
 
 PKCE 登录需要浏览器回调。远程服务器无法弹出本地浏览器时，可复制授权链接到本机浏览器完成登录。
+
+批量导出生成的 JSON 文件包含 Vibe / Studio API Key 明文，可用于跨网关备份恢复；请仅在可信设备保存，不要提交到 Git 或公开分享。导入时重复 API Key 或同名账号会自动跳过。
 
 ## 客户端接入
 
@@ -176,6 +197,9 @@ curl http://localhost:3080/v1/chat/completions \
 | `MISTRAL_STUDIO_API_KEY` | 空 | 与 `MISTRAL_API_KEY` 配套的 Studio/API Key |
 | `MISTRAL_BASE_URL` | `https://api.mistral.ai/v1` | 默认 Mistral 上游地址 |
 | `MISTRAL_MODELS_DEV_URL` | `https://models.dev/api.json` | 模型元数据补全源 |
+| `HTTP_PROXY` | 空 | 出站 HTTP 代理，例如 `http://127.0.0.1:7897` |
+| `HTTPS_PROXY` | 空 | 出站 HTTPS 代理，通常与 `HTTP_PROXY` 相同 |
+| `NO_PROXY` | `localhost,127.0.0.1,::1` | 不经过代理的地址列表 |
 | `TRUST_PROXY` | `false` | 位于可信反向代理后时设为 `true` |
 | `MAX_BODY_BYTES` | `33554432` | 请求体上限，默认 32 MB |
 
@@ -236,9 +260,13 @@ Authorization: Bearer mvg-your-gateway-key
 
 先在 Web 控制台执行 **从账号池同步模型**，确认至少有一个健康账号；再检查该账号套餐是否支持目标模型。
 
+### 额度读取错误：`fetch failed`
+
+优先检查能否访问 `https://api.mistral.ai`。如果浏览器或 `curl` 通过代理可以访问，但控制台仍显示 `fetch failed`，通常是因为 Node.js 原生 `fetch` 默认不读取 `HTTP_PROXY/HTTPS_PROXY`。请按上面的 **通过 HTTP(S) 代理访问 Mistral** 配置 `.env`，并使用 `npm start` 重启服务。新版错误提示会附带底层原因，例如 `UND_ERR_CONNECT_TIMEOUT`、`ENOTFOUND` 或 TLS 错误。
+
 ### 请求中途失败或频繁切换账号
 
-检查上游限流、账号额度和网络状况。多账号场景可在设置中尝试 **最少并发优先**，并适当调整首包超时、最大并发和故障转移次数。
+检查上游限流、账号额度和网络状况。多账号场景可在设置中尝试 **最少并发优先**，并适当调整流式首包超时、非流式 Headers 超时、最大并发和故障转移次数。
 
 ### 流式输出在反向代理后卡住
 

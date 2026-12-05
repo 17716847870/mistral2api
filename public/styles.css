@@ -348,6 +348,12 @@ h3 {
   background: var(--bg-subtle);
 }
 
+.chip-info {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
 .chip-success {
   color: var(--success);
   border-color: color-mix(in srgb, var(--success) 40%, transparent);
@@ -667,6 +673,28 @@ textarea {
   resize: vertical;
   line-height: 1.45;
 }
+input[type="file"] {
+  inline-size: 100%;
+  min-block-size: 40px;
+  padding: 0.4rem 0.55rem;
+  font: inherit;
+  font-size: 0.86rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+input[type="file"]::file-selector-button {
+  margin-inline-end: 0.65rem;
+  padding: 0.35rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  cursor: pointer;
+}
 
 input:focus-visible,
 textarea:focus-visible,
@@ -956,6 +984,34 @@ dialog::backdrop {
   font-size: 0.9rem;
 }
 
+.account-test-prompt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.45rem 0.85rem;
+  padding: 0.75rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+}
+
+.account-test-prompt > div {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  flex: none;
+}
+
+.account-test-prompt code {
+  padding: 0.2rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  font-family: var(--font-mono);
+  font-size: 0.84rem;
+}
+
 .account-test-result {
   display: grid;
   gap: 0.8rem;
@@ -1001,15 +1057,16 @@ dialog::backdrop {
 .account-test-preview {
   margin: 0;
   padding: 0.7rem 0.8rem;
-  max-block-size: 220px;
+  min-block-size: 148px;
+  max-block-size: 280px;
   overflow: auto;
-  border: 1px solid var(--border);
+  border: 1px solid #263246;
   border-radius: var(--radius-sm);
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  font: inherit;
-  font-size: 0.84rem;
-  line-height: 1.55;
+  background: #0e1522;
+  color: #e6edf7;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  line-height: 1.65;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }

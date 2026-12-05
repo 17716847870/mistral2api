@@ -298,6 +298,7 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
     assert.equal(accountTest.status, 200);
     assert.equal(accountTest.accountId, acc2.id);
     assert.equal(accountTest.bucket, "vibe");
+    assert.equal(accountTest.prompt, "hi");
     assert.ok(accountTest.firstTokenMs > 0);
     assert.ok(accountTest.latencyMs > 0);
     assert.match(accountTest.preview, /Hello from stream!/);
@@ -305,6 +306,7 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
     assert.equal(testHits.length, 1);
     assert.equal(testHits[0].key, "vibe-key-2");
     assert.equal(testHits[0].body.stream, true);
+    assert.equal(testHits[0].body.messages[0].content, "hi");
 
     // 6. Create a Gateway Proxy API Key and verify it remains copyable from list
     const keyCreated = await fetch(`${appBase}/api/api-keys`, {
@@ -382,6 +384,14 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
     assert.ok(Math.abs(usage.byAccount[0].cacheHitRate - 1600 / 3000) < 1e-9);
     assert.ok(Math.abs(usage.bySession[0].cacheHitRate - 1600 / 3000) < 1e-9);
     assert.ok(usage.totals.costUsd > 0);
+    assert.equal(usage.byApiKey.length, 1);
+    assert.equal(usage.byApiKey[0].name, "E2E Client");
+    assert.equal(usage.byApiKey[0].requests, 2);
+    assert.equal(usage.byApiKey[0].inputTokens, 1400);
+    assert.equal(usage.byApiKey[0].cacheReadTokens, 1600);
+    assert.equal(usage.byApiKey[0].outputTokens, 1500);
+    assert.equal(usage.byApiKey[0].totalTokens, 4500);
+    assert.ok(usage.byApiKey[0].costUsd > 0);
 
     const recentPage = await fetch(`${appBase}/api/usage/recent?range=24h&page=1&pageSize=10`, {
       headers: { cookie },
@@ -441,6 +451,49 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
     assert.equal(batchRes.imported[0].plan, "Vibe Pro");
     assert.equal(batchRes.imported[0].hasStudioKey, true);
     assert.equal(batchRes.imported[1].hasStudioKey, false);
+
+    // 11b. Export full account backup, then restore one account from JSON text
+    //      while preserving baseURL, priority, enabled state and Studio key.
+    const exportRes = await fetch(`${appBase}/api/accounts/export`, { headers: { cookie } });
+    assert.equal(exportRes.status, 200);
+    assert.match(exportRes.headers.get("content-disposition") || "", /attachment; filename=/);
+    const exported = await exportRes.json();
+    assert.equal(exported.format, "mistral-vibe-gateway-accounts");
+    assert.equal(exported.version, 1);
+    assert.equal(exported.accounts.length, 5);
+    const exportedBatch = exported.accounts.find((item) => item.name === "batch1@example.com");
+    assert.equal(exportedBatch.apiKey, "mstrl_batch_vibe_1");
+    assert.equal(exportedBatch.studioApiKey, "mstrl_batch_studio_1");
+    assert.equal(exportedBatch.baseURL, `${mockBase}/v1`);
+    assert.equal(exportedBatch.priority, 50);
+    assert.equal(exportedBatch.enabled, true);
+
+    const restoreRes = await fetch(`${appBase}/api/accounts/batch-import`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        text: JSON.stringify({
+          format: "mistral-vibe-gateway-accounts",
+          version: 1,
+          accounts: [
+            {
+              name: "JSON Restore",
+              apiKey: "mstrl_json_restore_vibe",
+              studioApiKey: "mstrl_json_restore_studio",
+              baseURL: `${mockBase}/v1`,
+              enabled: false,
+              priority: 7,
+            },
+          ],
+        }),
+      }),
+    }).then((r) => r.json());
+    assert.equal(restoreRes.counts.imported, 1);
+    assert.equal(restoreRes.imported[0].name, "JSON Restore");
+    assert.equal(restoreRes.imported[0].priority, 7);
+    assert.equal(restoreRes.imported[0].enabled, false);
+    assert.equal(restoreRes.imported[0].baseURL, `${mockBase}/v1`);
+    assert.equal(restoreRes.imported[0].hasStudioKey, true);
 
     // 12. Streaming pre-first-chunk timeout failover: stall pinned account (Backup-2) past 1s ->
     //     gateway aborts before committing HTTP 200 and seamlessly fails over to another healthy account!

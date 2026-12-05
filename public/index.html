@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>Mistral Vibe Gateway</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/styles.css?v=4">
+  <link rel="stylesheet" href="/styles.css?v=6">
 </head>
 <body>
   <div id="live-status" class="visually-hidden" role="status" aria-live="polite"></div>
@@ -103,6 +103,7 @@
             <button type="button" id="btn-pkce-add" class="btn btn-primary">Mistral 浏览器登录 (PKCE)</button>
             <button type="button" id="btn-manual-add" class="btn">手动添加账号</button>
             <button type="button" id="btn-batch-import" class="btn">批量导入</button>
+            <button type="button" id="btn-batch-export" class="btn">批量导出</button>
             <button type="button" id="btn-refresh-budgets" class="btn">刷新全部额度</button>
           </div>
         </div>
@@ -216,6 +217,32 @@
         </div>
 
         <div class="card stack-sm">
+          <div class="section-header compact-header">
+            <div>
+              <h3 id="usage-api-keys-caption">按 API Key 统计</h3>
+              <p class="hint">展示每个网关 API Key 的 Token 用量与估算成本；未使用的 Key 也会以 0 显示，已删除 Key 的历史用量继续保留。</p>
+            </div>
+          </div>
+          <div tabindex="0" role="region" aria-labelledby="usage-api-keys-caption" class="table-wrapper">
+            <table class="data-table compact">
+              <thead>
+                <tr>
+                  <th scope="col">Key 名称 / 前缀</th>
+                  <th scope="col">状态</th>
+                  <th scope="col">成功 / 总数</th>
+                  <th scope="col">输入 / 缓存 / 输出</th>
+                  <th scope="col">总 Token</th>
+                  <th scope="col">缓存命中率</th>
+                  <th scope="col">估算成本</th>
+                  <th scope="col">最近使用</th>
+                </tr>
+              </thead>
+              <tbody id="usage-api-keys-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card stack-sm">
           <h3 id="usage-sessions-caption">按会话 (Session) 花费 Top 15</h3>
           <div tabindex="0" role="region" aria-labelledby="usage-sessions-caption" class="table-wrapper">
             <table class="data-table compact">
@@ -255,6 +282,7 @@
                   <th scope="col">状态</th>
                   <th scope="col">账号</th>
                   <th scope="col">模型</th>
+                  <th scope="col">类型</th>
                   <th scope="col">耗时</th>
                   <th scope="col" title="从请求开始到收到首个流式 token 的时间">首字</th>
                   <th scope="col">Token (缓存)</th>
@@ -426,21 +454,27 @@
                   <input id="set-firstTokenTimeoutSec" name="firstTokenTimeoutSec" type="number" min="0" max="300" required>
                 </div>
                 <div class="field">
-                  <label for="set-maxFailoverAttempts">单次请求最多故障转移次数</label>
-                  <input id="set-maxFailoverAttempts" name="maxFailoverAttempts" type="number" min="1" max="20" required>
+                  <label for="set-nonStreamHeadersTimeoutSec">非流式 Headers 超时 / 切号 (秒, 0=不限)</label>
+                  <input id="set-nonStreamHeadersTimeoutSec" name="nonStreamHeadersTimeoutSec" type="number" min="0" max="600" required>
                 </div>
               </div>
               <div class="inline-numbers">
                 <div class="field">
+                  <label for="set-maxFailoverAttempts">单次请求最多故障转移次数</label>
+                  <input id="set-maxFailoverAttempts" name="maxFailoverAttempts" type="number" min="1" max="20" required>
+                </div>
+                <div class="field">
                   <label for="set-budgetRefreshIntervalMin">后台自动刷新额度间隔 (分钟, 0=关闭)</label>
                   <input id="set-budgetRefreshIntervalMin" name="budgetRefreshIntervalMin" type="number" min="0" max="1440" required>
                 </div>
+              </div>
+              <div class="inline-numbers">
                 <div class="field">
                   <label for="set-logRetentionDays">请求日志保留天数 (0=永久)</label>
                   <input id="set-logRetentionDays" name="logRetentionDays" type="number" min="0" max="365" required>
                 </div>
               </div>
-              <span class="hint">流式请求超过首包超时仍未吐出第一个 chunk 时，自动中断当前账号并无感切换到池内其他空闲账号。</span>
+              <span class="hint">流式请求超过首包超时仍未收到第一个 chunk，或非流式请求超过 Headers 超时仍未收到响应头时，自动中断当前账号并切换到池内其他空闲账号。</span>
             </fieldset>
           </div>
         </form>
@@ -521,7 +555,7 @@
   <dialog id="account-test-dialog" closedby="any" aria-labelledby="account-test-title">
     <form id="account-test-form" class="dialog-body stack-md">
       <div class="dialog-header">
-        <h1 id="account-test-title" class="dialog-title">账号流式测试</h1>
+        <h1 id="account-test-title" class="dialog-title">测试账号连接</h1>
         <button type="button" class="icon-btn" data-close-dialog="account-test-dialog" aria-label="关闭">✕</button>
       </div>
 
@@ -544,7 +578,15 @@
         <span id="account-test-model-hint" class="hint">只会请求当前账号，不会走账号池自动切换。</span>
       </div>
 
-      <div id="account-test-result" class="account-test-result" hidden aria-live="polite">
+      <div class="account-test-prompt">
+        <div>
+          <span class="hint">测试提示词</span>
+          <code>hi</code>
+        </div>
+        <span class="hint">点击“开始测试”后，会向当前账号发送这条消息并展示模型返回内容。</span>
+      </div>
+
+      <div id="account-test-result" class="account-test-result" aria-live="polite">
         <div class="account-test-metrics">
           <div class="account-test-metric">
             <span>HTTP 状态</span>
@@ -560,8 +602,10 @@
           </div>
         </div>
         <div class="account-test-preview-wrap">
-          <span class="hint">响应预览</span>
-          <pre id="account-test-preview" class="account-test-preview">—</pre>
+          <span class="hint">模型返回内容</span>
+          <pre id="account-test-preview" class="account-test-preview">&gt; hi
+
+准备测试。点击“开始测试”按钮开始…</pre>
         </div>
       </div>
 
@@ -569,7 +613,7 @@
 
       <div class="dialog-actions">
         <button type="button" class="btn" data-close-dialog="account-test-dialog">关闭</button>
-        <button type="submit" id="account-test-submit" class="btn btn-primary">开始流式测试</button>
+        <button type="submit" id="account-test-submit" class="btn btn-primary">开始测试</button>
       </div>
     </form>
   </dialog>
@@ -639,7 +683,13 @@
       </div>
 
       <div class="field">
-        <label for="batch-import-text">账号列表（每行一个）</label>
+        <label for="batch-import-file">选择导出文件或账号文本（可选）</label>
+        <input id="batch-import-file" name="file" type="file" accept=".json,.txt,application/json,text/plain">
+        <span class="hint">推荐选择本页面导出的 JSON 文件，可完整恢复每个账号的密钥、Base URL、优先级和启用状态；也可选择或粘贴 TXT 账号列表。</span>
+      </div>
+
+      <div class="field">
+        <label for="batch-import-text">或直接粘贴账号列表（每行一个）</label>
         <textarea
           id="batch-import-text"
           name="text"
@@ -650,11 +700,11 @@
           placeholder="邮箱----密码----VibeKey----StudioKey&#10;或 备注----VibeKey----StudioKey&#10;或 备注----VibeKey"
           autofocus
         ></textarea>
-        <span class="hint">支持 <code>----</code> / <code>|</code> / 逗号分隔，自动跳过空行、<code>#</code> 注释和已存在账号，导入后自动同步额度与模型。</span>
+        <span class="hint">TXT 支持 <code>----</code> / <code>|</code> / 逗号分隔，自动跳过空行、<code>#</code> 注释和已存在账号；导入后自动同步额度与模型。</span>
       </div>
 
       <div class="field">
-        <label for="batch-import-priority">统一优先级 (越小越优先)</label>
+        <label for="batch-import-priority">TXT 导入统一优先级 (越小越优先)</label>
         <input id="batch-import-priority" name="priority" type="number" value="100" min="1" max="9999" required>
       </div>
 
@@ -679,6 +729,6 @@
     </form>
   </dialog>
 
-  <script type="module" src="/app.js?v=7"></script>
+  <script type="module" src="/app.js?v=11"></script>
 </body>
 </html>

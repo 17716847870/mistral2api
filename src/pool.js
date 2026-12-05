@@ -68,6 +68,17 @@ export function meterOf(budget) {
   };
 }
 
+export function describeFetchError(err) {
+  const message = err instanceof Error ? err.message : String(err);
+  const cause = err?.cause;
+  const code = typeof cause?.code === "string" ? cause.code : "";
+  const causeMessage = cause instanceof Error ? cause.message : "";
+  const details = [code, causeMessage].filter(
+    (value, index, values) => value && value !== message && values.indexOf(value) === index,
+  );
+  return details.length > 0 ? `${message} (${details.join(": ")})` : message;
+}
+
 async function fetchJson(url, headers = {}, timeoutMs = 15000) {
   const response = await fetch(url, {
     method: "GET",
@@ -277,6 +288,9 @@ export class AccountPool {
   recordAccountSuccess(accountId) {
     if (!accountId) return;
     this.transientStreak.delete(accountId);
+    // A successful upstream request means any prior account-level error and
+    // cooldown are stale. Clear them so the dashboard returns to "healthy".
+    this.store.clearAccountCooldown(accountId);
   }
 
   #getBucketCooldownUntil(accountId, bucket) {
@@ -626,7 +640,7 @@ export class AccountPool {
         if (res.ok) return res.payload;
         return { error: `HTTP ${res.status}` };
       } catch (err) {
-        return { error: err instanceof Error ? err.message : String(err) };
+        return { error: describeFetchError(err) };
       }
     };
 

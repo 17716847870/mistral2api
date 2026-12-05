@@ -16,6 +16,53 @@ function looksLikeMistralKey(value) {
   return /^(mstrl_|msk-)/i.test(String(value || "").trim());
 }
 
+export function parseAccountImportPayload(body) {
+  const normalizeEntry = (item, index) => {
+    const priorityValue = item?.priority;
+    const hasPriority =
+      priorityValue !== undefined &&
+      priorityValue !== null &&
+      priorityValue !== '' &&
+      Number.isFinite(Number(priorityValue));
+    return {
+      lineNo: index + 1,
+      name: typeof item?.name === 'string' ? item.name.trim() : '',
+      apiKey: typeof item?.apiKey === 'string' ? item.apiKey.trim() : '',
+      studioApiKey: typeof item?.studioApiKey === 'string' ? item.studioApiKey.trim() : '',
+      baseURL: typeof item?.baseURL === 'string' ? item.baseURL.trim() : '',
+      enabled: typeof item?.enabled === 'boolean' ? item.enabled : undefined,
+      priority: hasPriority ? Math.round(Number(priorityValue)) : undefined,
+    };
+  };
+
+  if (Array.isArray(body?.accounts)) {
+    return { source: 'json', entries: body.accounts.map(normalizeEntry) };
+  }
+
+  const rawText = typeof body?.text === 'string' ? body.text.trim() : '';
+  if (!rawText) return { source: 'text', entries: [] };
+
+  if (rawText.startsWith('{') || rawText.startsWith('[')) {
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      const err = new Error('导入文件不是有效的 JSON。');
+      err.status = 400;
+      throw err;
+    }
+    const accounts = Array.isArray(parsed) ? parsed : parsed?.accounts;
+    if (!Array.isArray(accounts)) {
+      const err = new Error('JSON 导入文件缺少 accounts 数组。');
+      err.status = 400;
+      throw err;
+    }
+    return { source: 'json', entries: accounts.map(normalizeEntry) };
+  }
+
+  return { source: 'text', entries: parseBatchAccountLines(rawText).map(normalizeEntry) };
+}
+
 /**
  * Parse multi-line bulk account input. Supported formats per line:
  * - email----password----vibeKey----studioKey
@@ -171,15 +218,35 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
       return;
     }
 
+    if (pathname === "/api/accounts/export" && method === "GET") {
+      const accounts = store.listAccounts({ includeSecrets: true }).map((account) => ({
+        name: account.name,
+        apiKey: account.apiKey,
+        studioApiKey: account.studioApiKey,
+        baseURL: account.baseURL,
+        enabled: account.enabled,
+        priority: account.priority,
+      }));
+      const exportedAt = new Date().toISOString();
+      const stamp = exportedAt.slice(0, 19).replace(/[:T]/g, "-");
+      sendJson(
+        res,
+        200,
+        {
+          format: "mistral-vibe-gateway-accounts",
+          version: 1,
+          exportedAt,
+          accounts,
+        },
+        {
+          "content-disposition": 'attachment; filename="mistral-vibe-gateway-accounts-' + stamp + '.json"',
+        },
+      );
+      return;
+    }
+
     if (pathname === "/api/accounts/batch-import" && method === "POST") {
-      const entries = Array.isArray(body?.accounts)
-        ? body.accounts.map((a, idx) => ({
-            lineNo: idx + 1,
-            name: typeof a?.name === "string" ? a.name.trim() : "",
-            apiKey: typeof a?.apiKey === "string" ? a.apiKey.trim() : "",
-            studioApiKey: typeof a?.studioApiKey === "string" ? a.studioApiKey.trim() : "",
-          }))
-        : parseBatchAccountLines(body?.text);
+      const { entries } = parseAccountImportPayload(body);
 
       if (entries.length === 0) {
         sendJson(res, 400, { error: "No account lines found to import." });
@@ -212,9 +279,9 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
             name: item.name,
             apiKey: item.apiKey,
             studioApiKey: item.studioApiKey,
-            baseURL: defaultBaseURL,
-            enabled,
-            priority,
+            baseURL: item.baseURL || defaultBaseURL,
+            enabled: item.enabled ?? enabled,
+            priority: item.priority ?? priority,
           });
           seenKeys.add(item.apiKey);
           if (account.name) seenNames.add(account.name.toLowerCase());

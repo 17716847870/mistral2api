@@ -430,7 +430,7 @@ export class GatewayStore {
 
   updateAccountBudget(id, snapshot) {
     const now = Number(snapshot.at) || Date.now();
-    const errorMsg = [snapshot.subscriptionError, snapshot.budgetError].filter(Boolean).join("; ");
+    const errorMsg = [...new Set([snapshot.subscriptionError, snapshot.budgetError].filter(Boolean))].join("; ");
     this.db
       .prepare(
         `UPDATE accounts
@@ -763,6 +763,101 @@ export class GatewayStore {
         costUsd: Number(r.cost_usd),
       }));
 
+    const apiKeyStats = this.db
+      .prepare(
+        `SELECT
+          proxy_key_id,
+          COUNT(*) AS requests,
+          SUM(CASE WHEN status >= 200 AND status < 300 THEN 1 ELSE 0 END) AS success_requests,
+          COALESCE(SUM(input_tokens), 0) AS input_tokens,
+          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+          COALESCE(SUM(output_tokens), 0) AS output_tokens,
+          COALESCE(SUM(total_tokens), 0) AS total_tokens,
+          COALESCE(SUM(cost_usd), 0) AS cost_usd,
+          COALESCE(SUM(unpriced_tokens), 0) AS unpriced_tokens,
+          COALESCE(MAX(created_at), 0) AS last_at
+         FROM request_logs ${where}
+         GROUP BY proxy_key_id`,
+      )
+      .all(...args);
+    const statsByKeyId = new Map(apiKeyStats.map((row) => [String(row.proxy_key_id ?? ""), row]));
+    const proxyKeys = this.db
+      .prepare("SELECT id, name, key_prefix, enabled, created_at FROM proxy_keys ORDER BY created_at DESC")
+      .all();
+
+    const buildApiKeyUsage = (key, row) => {
+      const inputTokens = Number(row?.input_tokens ?? 0);
+      const cacheReadTokens = Number(row?.cache_read_tokens ?? 0);
+      const outputTokens = Number(row?.output_tokens ?? 0);
+      const totalTokens = Number(row?.total_tokens ?? 0);
+      return {
+        keyId: key.id,
+        name: key.name,
+        keyPrefix: key.keyPrefix || "",
+        kind: key.kind,
+        enabled: key.enabled !== false,
+        requests: Number(row?.requests ?? 0),
+        successRequests: Number(row?.success_requests ?? 0),
+        inputTokens,
+        cacheReadTokens,
+        outputTokens,
+        totalTokens,
+        cacheHitRate: calculateCacheHitRate(inputTokens, cacheReadTokens),
+        costUsd: Number(row?.cost_usd ?? 0),
+        unpricedTokens: Number(row?.unpriced_tokens ?? 0),
+        lastAt: Number(row?.last_at ?? 0),
+      };
+    };
+
+    const byApiKey = proxyKeys.map((key) => {
+      const row = statsByKeyId.get(key.id);
+      statsByKeyId.delete(key.id);
+      return buildApiKeyUsage(
+        {
+          id: key.id,
+          name: key.name,
+          keyPrefix: key.key_prefix,
+          kind: "managed",
+          enabled: key.enabled === 1,
+        },
+        row,
+      );
+    });
+
+    // Keep historical rows for deleted keys and for env/static or unauthenticated access.
+    for (const [keyId, row] of statsByKeyId) {
+      if (keyId === "env") {
+        byApiKey.push(
+          buildApiKeyUsage(
+            { id: keyId, name: "环境变量静态 Key", keyPrefix: "PROXY_API_KEYS", kind: "env", enabled: true },
+            row,
+          ),
+        );
+      } else if (keyId === "") {
+        byApiKey.push(
+          buildApiKeyUsage(
+            { id: keyId, name: "未标识 / 开放代理", keyPrefix: "—", kind: "open", enabled: true },
+            row,
+          ),
+        );
+      } else {
+        byApiKey.push(
+          buildApiKeyUsage(
+            { id: keyId, name: "已删除 Key", keyPrefix: keyId, kind: "deleted", enabled: false },
+            row,
+          ),
+        );
+      }
+    }
+
+    byApiKey.sort(
+      (a, b) =>
+        b.costUsd - a.costUsd ||
+        b.totalTokens - a.totalTokens ||
+        b.lastAt - a.lastAt ||
+        a.name.localeCompare(b.name, "zh-CN"),
+    );
+
     const sessionWhere = sinceMs > 0 ? "WHERE created_at >= ? AND session_id != ''" : "WHERE session_id != ''";
     const bySession = this.db
       .prepare(
@@ -807,6 +902,7 @@ export class GatewayStore {
       totals,
       byModel,
       byAccount,
+      byApiKey,
       bySession,
       recent,
     };

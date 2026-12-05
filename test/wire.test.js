@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { parseBatchAccountLines } from "../src/admin-api.js";
+import { parseAccountImportPayload, parseBatchAccountLines } from "../src/admin-api.js";
 import { resolveModelEntry } from "../src/catalogue.js";
 import { DEFAULT_GATEWAY_SETTINGS } from "../src/config.js";
 import {
@@ -149,6 +149,35 @@ describe("Mistral wire translation & cache safety", () => {
     assert.deepEqual(rows[4], { lineNo: 7, name: "", apiKey: "mstrl_vibeKey5", studioApiKey: "" });
   });
 
+  it("parses JSON account backups while preserving per-account connection settings", () => {
+    const payload = parseAccountImportPayload({
+      text: JSON.stringify({
+        format: "mistral-vibe-gateway-accounts",
+        version: 1,
+        accounts: [
+          {
+            name: "Backup Account",
+            apiKey: "mstrl_backup_vibe",
+            studioApiKey: "mstrl_backup_studio",
+            baseURL: "https://example.test/v1",
+            enabled: false,
+            priority: 7,
+          },
+        ],
+      }),
+    });
+    assert.equal(payload.source, "json");
+    assert.deepEqual(payload.entries[0], {
+      lineNo: 1,
+      name: "Backup Account",
+      apiKey: "mstrl_backup_vibe",
+      studioApiKey: "mstrl_backup_studio",
+      baseURL: "https://example.test/v1",
+      enabled: false,
+      priority: 7,
+    });
+    assert.throws(() => parseAccountImportPayload({ text: "{\"accounts\": [}" }), /有效的 JSON/);
+  });
   it("prepares full Mistral payload with stop, max_tokens clamp, and reasoning_effort", () => {
     const modelEntry = resolveModelEntry("deepseek-v4-1-flash-1017");
     const { body } = prepareMistralPayload(

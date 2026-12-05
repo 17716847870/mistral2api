@@ -20,12 +20,12 @@
     "sqlite"
   ],
   "engines": {
-    "node": ">=22.13"
+    "node": ">=22.23.1"
   },
   "main": "src/server.js",
   "scripts": {
-    "start": "node src/server.js",
-    "dev": "node --watch src/server.js",
+    "start": "node --env-file-if-exists=.env --use-env-proxy src/server.js",
+    "dev": "node --env-file-if-exists=.env --use-env-proxy --watch src/server.js",
     "test": "node --test test/*.test.js"
   }
 }

@@ -679,18 +679,18 @@ async function openAccountTestDialog(acc) {
   $("account-test-account-name").textContent = acc.name;
   $("account-test-bucket").textContent =
     acc.activeBucket === "api" ? "Studio / API" : "Vibe Code";
-  $("account-test-result").hidden = true;
+  $("account-test-result").hidden = false;
   $("account-test-status").textContent = "—";
   $("account-test-first-token").textContent = "—";
   $("account-test-latency").textContent = "—";
-  $("account-test-preview").textContent = "—";
+  $("account-test-preview").textContent = "> hi\n\n准备测试。点击“开始测试”按钮开始…";
   errNode.textContent = "";
   hintNode.textContent = "正在读取该账号的模型目录…";
   clearNode(select);
   select.append(el("option", { value: "" }, "正在加载模型…"));
   select.disabled = true;
   submit.disabled = true;
-  submit.textContent = "开始流式测试";
+  submit.textContent = "开始测试";
   dlg.showModal();
 
   let models = Array.isArray(acc.servedModels)
@@ -1052,6 +1052,67 @@ function renderUsage() {
     }
   }
 
+  // By API key
+  const kBody = $("usage-api-keys-tbody");
+  clearNode(kBody);
+  const apiKeyRows = data.byApiKey ?? [];
+  if (apiKeyRows.length === 0) {
+    kBody.append(el("tr", null, el("td", { colSpan: 8, className: "empty-state" }, "暂无 API Key 统计")));
+  } else {
+    for (const r of apiKeyRows) {
+      let statusLabel = "启用";
+      let statusClass = "chip-success";
+      if (r.kind === "deleted") {
+        statusLabel = "已删除";
+        statusClass = "chip-danger";
+      } else if (r.kind === "env") {
+        statusLabel = "环境变量";
+        statusClass = "chip-info";
+      } else if (r.kind === "open") {
+        statusLabel = "开放代理";
+        statusClass = "chip-warn";
+      } else if (!r.enabled) {
+        statusLabel = "停用";
+        statusClass = "chip-neutral";
+      }
+      kBody.append(
+        el(
+          "tr",
+          null,
+          el(
+            "td",
+            { dataset: { label: "Key" } },
+            el("div", { className: "model-cell-title" }, r.name),
+            el("div", { className: "mono hint" }, r.keyPrefix || "—"),
+          ),
+          el(
+            "td",
+            { dataset: { label: "状态" } },
+            el("span", { className: `chip ${statusClass}` }, statusLabel),
+          ),
+          el(
+            "td",
+            { dataset: { label: "成功 / 总数" }, className: "tabular" },
+            `${r.successRequests} / ${r.requests}`,
+          ),
+          el(
+            "td",
+            { dataset: { label: "输入 / 缓存 / 输出" }, className: "tabular" },
+            `${formatTokens(r.inputTokens)} / ${formatTokens(r.cacheReadTokens)} / ${formatTokens(r.outputTokens)}`,
+          ),
+          el("td", { dataset: { label: "总 Token" }, className: "tabular" }, formatTokens(r.totalTokens)),
+          el("td", { dataset: { label: "缓存命中率" }, className: "tabular" }, formatPercent(r.cacheHitRate)),
+          el(
+            "td",
+            { dataset: { label: "估算成本" }, className: "tabular" },
+            `≈${formatCost(r.costUsd)}${r.unpricedTokens > 0 ? ` · ${formatTokens(r.unpricedTokens)} 未定价` : ""}`,
+          ),
+          el("td", { dataset: { label: "最近使用" }, className: "hint" }, formatDateTime(r.lastAt)),
+        ),
+      );
+    }
+  }
+
   // By session
   const sBody = $("usage-sessions-tbody");
   clearNode(sBody);
@@ -1083,7 +1144,7 @@ function renderUsage() {
   const rBody = $("usage-recent-tbody");
   clearNode(rBody);
   if (recentItems.length === 0) {
-    rBody.append(el("tr", null, el("td", { colSpan: 9, className: "empty-state" }, "暂无请求明细")));
+    rBody.append(el("tr", null, el("td", { colSpan: 10, className: "empty-state" }, "暂无请求明细")));
   } else {
     for (const r of recentItems) {
       const ok = r.status >= 200 && r.status < 300;
@@ -1102,8 +1163,16 @@ function renderUsage() {
             "td",
             { dataset: { label: "模型" } },
             el("span", { className: "mono" }, r.model),
-            r.stream ? el("span", { className: "hint" }, " · stream") : null,
             r.error ? el("div", { className: "field-error" }, r.error.slice(0, 120)) : null,
+          ),
+          el(
+            "td",
+            { dataset: { label: "类型" } },
+            el(
+              "span",
+              { className: `chip ${r.stream ? "chip-info" : "chip-neutral"}` },
+              r.stream ? "流式" : "非流式",
+            ),
           ),
           el("td", { dataset: { label: "耗时" }, className: "tabular" }, `${r.latencyMs}ms`),
           el(
@@ -1332,7 +1401,12 @@ function populateSettingsForm(settings) {
   $("set-imageCountQuantum").value = String(settings.imageCountQuantum);
   $("set-defaultBaseURL").value = settings.defaultBaseURL;
   $("set-callSource").value = typeof settings.callSource === "string" ? settings.callSource : "";
-  $("set-firstTokenTimeoutSec").value = String(settings.firstTokenTimeoutSec ?? 45);
+  $("set-firstTokenTimeoutSec").value = String(
+    settings.firstTokenTimeoutSec ?? 30,
+  );
+  $("set-nonStreamHeadersTimeoutSec").value = String(
+    settings.nonStreamHeadersTimeoutSec ?? 120,
+  );
   $("set-maxFailoverAttempts").value = String(settings.maxFailoverAttempts);
   $("set-budgetRefreshIntervalMin").value = String(settings.budgetRefreshIntervalMin);
   $("set-logRetentionDays").value = String(settings.logRetentionDays ?? 7);
@@ -1439,10 +1513,56 @@ function wireEvents() {
   // Accounts actions
   $("btn-manual-add").addEventListener("click", () => openAccountDialog(null));
   $("btn-batch-import").addEventListener("click", () => {
+    $("batch-import-file").value = "";
     $("batch-import-text").value = "";
     $("batch-import-priority").value = "100";
     $("batch-import-error").textContent = "";
     $("batch-import-dialog").showModal();
+  });
+  $("btn-batch-export").addEventListener("click", async () => {
+    if (state.accounts.length === 0) {
+      showBanner("账号池为空，没有可导出的账号。", "error");
+      return;
+    }
+    const ok = await confirmAction(
+      "导出全部账号？",
+      "导出文件包含 Vibe / Studio API Key 明文，可用于在另一台网关完整恢复账号。请妥善保管，不要提交到 Git、网盘或公开聊天。",
+      "确认导出",
+    );
+    if (!ok) return;
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+    const link = document.createElement("a");
+    link.href = "/api/accounts/export";
+    link.download = `mistral-vibe-gateway-accounts-${stamp}.json`;
+    link.hidden = true;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    showBanner("账号导出已开始。文件包含明文密钥，请妥善保管。");
+  });
+  $("batch-import-file").addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    const errNode = $("batch-import-error");
+    if (!file) return;
+    errNode.textContent = "";
+    try {
+      const content = await file.text();
+      if (!content.trim()) throw new Error("文件内容为空。");
+      if (/\.json$/i.test(file.name)) {
+        let parsed;
+        try {
+          parsed = JSON.parse(content);
+        } catch {
+          throw new Error("JSON 文件格式无效，请选择本页面导出的账号文件。");
+        }
+        const accounts = Array.isArray(parsed) ? parsed : parsed?.accounts;
+        if (!Array.isArray(accounts)) throw new Error("JSON 文件缺少 accounts 数组。");
+      }
+      $("batch-import-text").value = content;
+    } catch (err) {
+      e.target.value = "";
+      errNode.textContent = err instanceof Error ? err.message : String(err);
+    }
   });
   $("btn-pkce-add").addEventListener("click", () => openPkceDialog("", ""));
   $("account-form").addEventListener("submit", handleAccountFormSubmit);
@@ -1456,7 +1576,7 @@ function wireEvents() {
     const btn = $("account-test-submit");
 
     errNode.textContent = "";
-    resultNode.hidden = true;
+    resultNode.hidden = false;
     if (!accountId) {
       errNode.textContent = "测试账号已失效，请重新打开测试窗口。";
       return;
@@ -1467,7 +1587,11 @@ function wireEvents() {
     }
 
     btn.disabled = true;
-    btn.textContent = "流式测试中…";
+    btn.textContent = "测试中…";
+    $("account-test-status").textContent = "请求中…";
+    $("account-test-first-token").textContent = "—";
+    $("account-test-latency").textContent = "—";
+    $("account-test-preview").textContent = "> hi\n\n正在等待模型返回…";
     try {
       const res = await api("/api/accounts/" + encodeURIComponent(accountId) + "/test-stream", {
         method: "POST",
@@ -1481,14 +1605,17 @@ function wireEvents() {
         Number(res.firstTokenMs) > 0 ? res.firstTokenMs + "ms" : "—";
       $("account-test-latency").textContent =
         Number(res.latencyMs) > 0 ? res.latencyMs + "ms" : "—";
-      $("account-test-preview").textContent = res.preview || "—";
+      $("account-test-preview").textContent = res.preview || (res.ok ? "模型没有返回文本内容。" : "请求失败，未收到返回内容。");
       if (!res.ok) errNode.textContent = res.error || "流式测试失败。";
     } catch (err) {
-      if (generation === state.accountTestGeneration) errNode.textContent = err.message;
+      if (generation === state.accountTestGeneration) {
+        errNode.textContent = err.message;
+        $("account-test-preview").textContent = "> hi\n\n请求失败，未收到返回内容。";
+      }
     } finally {
       if (generation === state.accountTestGeneration) {
         btn.disabled = false;
-        btn.textContent = "开始流式测试";
+        btn.textContent = "开始测试";
       }
     }
   });
@@ -1650,6 +1777,7 @@ function wireEvents() {
       stickySession: $("set-stickySession").checked,
       maxConcurrentPerAccount: Number(fd.get("maxConcurrentPerAccount")),
       firstTokenTimeoutSec: Number(fd.get("firstTokenTimeoutSec")),
+      nonStreamHeadersTimeoutSec: Number(fd.get("nonStreamHeadersTimeoutSec")),
       logRetentionDays: Number(fd.get("logRetentionDays")),
       defaultReasoningStrategy: String(fd.get("defaultReasoningStrategy") || "high"),
       reasoningOutputMode: String(fd.get("reasoningOutputMode") || "reasoning_content"),

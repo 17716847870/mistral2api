@@ -3,7 +3,7 @@ import {
   calculateUsageCost,
   resolveModelEntry,
 } from "./catalogue.js";
-import { ATTRIBUTION_UA, DEFAULT_BASE_URL } from "./config.js";
+import { ATTRIBUTION_UA, DEFAULT_BASE_URL, DEFAULT_GATEWAY_SETTINGS } from "./config.js";
 import {
   affinityHeader,
   deriveSessionId,
@@ -20,6 +20,20 @@ function formatFetchError(err) {
   const detail = typeof cause.message === "string" ? cause.message : "";
   const extra = [code, detail].filter(Boolean).join(": ");
   return extra ? `${base} (${extra})` : base;
+}
+
+/** Resolve the timeout for the current upstream attempt phase. */
+export function resolveAttemptTimeoutMs(settings = {}, isStream = false) {
+  const fallback = isStream
+    ? DEFAULT_GATEWAY_SETTINGS.firstTokenTimeoutSec
+    : DEFAULT_GATEWAY_SETTINGS.nonStreamHeadersTimeoutSec;
+  const raw = isStream ? settings.firstTokenTimeoutSec : settings.nonStreamHeadersTimeoutSec;
+  const value = Number(raw);
+  const seconds =
+    raw === undefined || raw === null || raw === "" || !Number.isFinite(value)
+      ? fallback
+      : Math.max(0, Math.round(value));
+  return seconds > 0 ? seconds * 1_000 : 0;
 }
 
 function sendOpenAiError(res, status, message, { type = "api_error", code = null, headers = {} } = {}) {
@@ -223,11 +237,7 @@ export async function handleOpenAiChatCompletions(req, res, { store, pool, auth,
         ...affinityHeader(baseURL, sessionId, settings.sendAffinity),
       };
 
-      const ftSec = Number.isFinite(Number(settings.firstTokenTimeoutSec))
-        ? Number(settings.firstTokenTimeoutSec)
-        : 45;
-      const firstTokenTimeoutMs =
-        ftSec > 0 ? (isStream ? ftSec * 1000 : Math.max(ftSec * 1000, 180_000)) : 0;
+      const attemptTimeoutMs = resolveAttemptTimeoutMs(settings, isStream);
 
       const hardTimeout = AbortSignal.timeout(600_000);
       const attemptAbort = new AbortController();
@@ -240,12 +250,12 @@ export async function handleOpenAiChatCompletions(req, res, { store, pool, auth,
         }
       };
 
-      if (firstTokenTimeoutMs > 0) {
+      if (attemptTimeoutMs > 0) {
         ftTimer = setTimeout(() => {
           const stage = isStream ? "first-token" : "headers";
-          timedOutMessage = `Upstream ${stage} timeout after ${Math.round(firstTokenTimeoutMs / 1000)}s`;
+          timedOutMessage = `Upstream ${stage} timeout after ${Math.round(attemptTimeoutMs / 1000)}s`;
           attemptAbort.abort(new Error(timedOutMessage));
-        }, firstTokenTimeoutMs);
+        }, attemptTimeoutMs);
       }
 
       const signal = AbortSignal.any([clientAbort.signal, hardTimeout, attemptAbort.signal]);

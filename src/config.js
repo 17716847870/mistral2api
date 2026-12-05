@@ -12,7 +12,8 @@ export const DEFAULT_GATEWAY_SETTINGS = {
   routingStrategy: "smart", // "smart" | "least_busy" | "round_robin" | "lowest_usage"
   stickySession: true,
   maxConcurrentPerAccount: 10, // soft concurrency cap per account (0 = unlimited)
-  firstTokenTimeoutSec: 45, // streaming pre-first-chunk failover timeout in seconds (0 = disabled)
+  firstTokenTimeoutSec: 30, // streaming pre-first-chunk failover timeout in seconds (0 = disabled)
+  nonStreamHeadersTimeoutSec: 120, // non-stream upstream response-header timeout in seconds (0 = disabled)
   logRetentionDays: 7, // auto-prune request_logs older than N days (0 = keep forever)
   defaultReasoningStrategy: "high", // "high" | "passthrough"
   reasoningOutputMode: "reasoning_content", // "reasoning_content" | "mistral_native" | "think_tags"
@@ -180,6 +181,12 @@ export function normalizeGatewaySettings(raw = {}) {
       0,
       300,
       DEFAULT_GATEWAY_SETTINGS.firstTokenTimeoutSec,
+    ),
+    nonStreamHeadersTimeoutSec: clampInt(
+      raw.nonStreamHeadersTimeoutSec,
+      0,
+      600,
+      DEFAULT_GATEWAY_SETTINGS.nonStreamHeadersTimeoutSec,
     ),
     logRetentionDays: clampInt(
       raw.logRetentionDays,

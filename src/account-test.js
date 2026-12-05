@@ -1,13 +1,13 @@
-import { ATTRIBUTION_UA, DEFAULT_BASE_URL } from "./config.js";
+import { ATTRIBUTION_UA, DEFAULT_BASE_URL, DEFAULT_GATEWAY_SETTINGS } from "./config.js";
 import {
   extractContentParts,
   MistralSseTransformer,
   prepareMistralPayload,
 } from "./mistral-wire.js";
 
-const DEFAULT_FIRST_TOKEN_TIMEOUT_SEC = 45;
 const MIN_HARD_TIMEOUT_MS = 120_000;
 const MAX_PREVIEW_CHARS = 4_000;
+const TEST_PROMPT = "hi";
 
 function formatFetchError(err) {
   const base = err instanceof Error ? err.message : String(err);
@@ -107,6 +107,7 @@ export async function runAccountStreamTest({ account, modelId, modelEntry, setti
     status: 0,
     firstTokenMs: 0,
     latencyMs: 0,
+    prompt: TEST_PROMPT,
     preview: "",
     usage: null,
   };
@@ -122,8 +123,8 @@ export async function runAccountStreamTest({ account, modelId, modelEntry, setti
   const { payloadJson } = prepareMistralPayload(
     {
       model: modelId,
-      messages: [{ role: "user", content: "请只回复：OK" }],
-      max_tokens: 128,
+      messages: [{ role: "user", content: TEST_PROMPT }],
+      max_tokens: 512,
       temperature: 0,
       stream: true,
     },
@@ -132,7 +133,7 @@ export async function runAccountStreamTest({ account, modelId, modelEntry, setti
 
   const firstTokenTimeoutSec = Number.isFinite(Number(settings.firstTokenTimeoutSec))
     ? Number(settings.firstTokenTimeoutSec)
-    : DEFAULT_FIRST_TOKEN_TIMEOUT_SEC;
+    : DEFAULT_GATEWAY_SETTINGS.firstTokenTimeoutSec;
   const firstTokenTimeoutMs = firstTokenTimeoutSec > 0 ? firstTokenTimeoutSec * 1_000 : 0;
   const hardTimeoutMs = Math.max(
     MIN_HARD_TIMEOUT_MS,
