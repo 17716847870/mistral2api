@@ -42,10 +42,18 @@ function parseNum(value) {
   return Number.isFinite(n) ? n : undefined;
 }
 
-function readLimitPair(headers, limitName, remainingName, resetName, altLimit, altRemaining, altReset) {
-  const limit = headerValue(headers, limitName) ?? headerValue(headers, altLimit);
-  const remaining = headerValue(headers, remainingName) ?? headerValue(headers, altRemaining);
-  const reset = headerValue(headers, resetName) ?? headerValue(headers, altReset);
+function firstHeader(headers, names) {
+  for (const name of names) {
+    const value = headerValue(headers, name);
+    if (value !== undefined && value !== null && String(value).trim() !== "") return value;
+  }
+  return undefined;
+}
+
+function readLimitPair(headers, limitNames, remainingNames, resetNames) {
+  const limit = firstHeader(headers, limitNames);
+  const remaining = firstHeader(headers, remainingNames);
+  const reset = firstHeader(headers, resetNames);
   if (limit === undefined && remaining === undefined && reset === undefined) return undefined;
   return {
     limit: parseNum(limit),
@@ -216,21 +224,15 @@ export class AccountPool {
     };
     const rpm = readLimitPair(
       headers,
-      "ratelimit-limit",
-      "ratelimit-remaining",
-      "ratelimit-reset",
-      "x-ratelimit-limit-requests",
-      "x-ratelimit-remaining-requests",
-      "x-ratelimit-reset-requests",
+      ["x-ratelimit-limit-req-minute", "ratelimit-limit", "x-ratelimit-limit-requests"],
+      ["x-ratelimit-remaining-req-minute", "ratelimit-remaining", "x-ratelimit-remaining-requests"],
+      ["x-ratelimit-reset-req-minute", "ratelimit-reset", "x-ratelimit-reset-requests"],
     );
     const tpm = readLimitPair(
       headers,
-      "x-ratelimit-limit-tokens",
-      "x-ratelimit-remaining-tokens",
-      "x-ratelimit-reset-tokens",
-      "ratelimit-limit-tokens",
-      "ratelimit-remaining-tokens",
-      "ratelimit-reset-tokens",
+      ["x-ratelimit-limit-tokens-minute", "x-ratelimit-limit-tokens", "ratelimit-limit-tokens"],
+      ["x-ratelimit-remaining-tokens-minute", "x-ratelimit-remaining-tokens", "ratelimit-remaining-tokens"],
+      ["x-ratelimit-reset-tokens-minute", "x-ratelimit-reset-tokens", "ratelimit-reset-tokens"],
     );
     // Only treat Retry-After as a rate-limit signal on HTTP 429.
     // Cloudflare/edge 5xx responses (e.g. HTTP 520/502/503) frequently attach

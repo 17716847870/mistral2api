@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>Mistral Vibe Gateway</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/styles.css?v=6">
+  <link rel="stylesheet" href="/styles.css?v=7">
 </head>
 <body>
   <div id="live-status" class="visually-hidden" role="status" aria-live="polite"></div>
@@ -366,7 +366,7 @@
               <div class="field mt-sm">
                 <label for="set-maxConcurrentPerAccount">单号软并发上限 (0=不限)</label>
                 <input id="set-maxConcurrentPerAccount" name="maxConcurrentPerAccount" type="number" min="0" max="200" required>
-                <span class="hint">粘性会话未超限时继续走原号保缓存；单号并发达到上限时自动溢出到空闲账号（建议 8–12）。</span>
+                <span class="hint">粘性会话未超限时继续走原号保缓存；单号并发达到上限时自动溢出到空闲账号。默认 8，长上下文流式请求如频繁首包超时可适当下调。</span>
               </div>
             </fieldset>
 
@@ -729,6 +729,6 @@
     </form>
   </dialog>
 
-  <script type="module" src="/app.js?v=11"></script>
+  <script type="module" src="/app.js?v=12"></script>
 </body>
 </html>

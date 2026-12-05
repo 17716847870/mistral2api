@@ -22,8 +22,8 @@ const state = {
   accountTestGeneration: 0,
 };
 
-const AUTO_REFRESH_MS = Object.freeze({ accounts: 10_000, usage: 5_000 });
-const autoRefreshTimers = { accounts: null, usage: null };
+const AUTO_REFRESH_MS = Object.freeze({ accounts: 10_000, usage: 5_000, countdown: 1_000 });
+const autoRefreshTimers = { accounts: null, usage: null, countdown: null };
 let accountLoadPromise = null;
 let usageLoadInFlight = false;
 let usageLoadSequence = 0;
@@ -118,10 +118,14 @@ function formatDateTime(ms) {
 }
 
 function formatCountdown(untilMs) {
-  const diff = Math.ceil((untilMs - Date.now()) / 1000);
-  if (diff <= 0) return "";
-  if (diff >= 60) return `${Math.ceil(diff / 60)} 分钟`;
-  return `${diff} 秒`;
+  const diff = Math.max(0, Math.ceil((untilMs - Date.now()) / 1000));
+  const hours = Math.floor(diff / 3600);
+  const minutes = Math.floor((diff % 3600) / 60);
+  const seconds = diff % 60;
+  if (hours > 0) {
+    return [hours, minutes, seconds].map((part) => String(part).padStart(2, "0")).join(":");
+  }
+  return [minutes, seconds].map((part) => String(part).padStart(2, "0")).join(":");
 }
 
 function announce(message) {
@@ -271,6 +275,27 @@ function startAutoRefresh() {
       void loadUsage({ silent: true, background: true });
     }
   }, AUTO_REFRESH_MS.usage);
+  autoRefreshTimers.countdown = window.setInterval(() => {
+    if (state.authenticated && state.activeTab === "accounts" && !document.hidden) {
+      updateAccountCountdowns();
+    }
+  }, AUTO_REFRESH_MS.countdown);
+}
+
+function updateAccountCountdowns() {
+  const nodes = [...document.querySelectorAll("[data-cooldown-until]")];
+  let expired = false;
+  for (const node of nodes) {
+    const until = Number(node.dataset.cooldownUntil);
+    const prefix = node.dataset.countdownPrefix || "";
+    const remaining = formatCountdown(until);
+    node.textContent = prefix + remaining;
+    if (!until || remaining === "00:00") expired = true;
+  }
+  if (expired && nodes.length > 0) {
+    for (const node of nodes) delete node.dataset.cooldownUntil;
+    void loadOverviewAndAccounts({ silent: true });
+  }
 }
 
 function refreshActiveTab() {
@@ -419,8 +444,43 @@ function renderAccounts() {
     const statusChip = !acc.enabled
       ? el("span", { className: "chip chip-neutral" }, "已停用")
       : cooling
-        ? el("span", { className: "chip chip-danger" }, `冷却中 · ${formatCountdown(acc.effectiveCooldownUntil)}`)
+        ? el(
+            "span",
+            {
+              className: "chip chip-danger",
+              dataset: {
+                cooldownUntil: String(acc.effectiveCooldownUntil),
+                countdownPrefix: "冷却中 · ",
+              },
+            },
+            `冷却中 · ${formatCountdown(acc.effectiveCooldownUntil)}`,
+          )
         : el("span", { className: "chip chip-success" }, "健康");
+
+    const rateLimited = cooling && /429|RATE_LIMIT/i.test(acc.cooldownReason || "");
+    const cooldownPanel = cooling
+      ? el(
+          "div",
+          { className: "account-cooldown" },
+          el(
+            "div",
+            { className: "account-cooldown-head" },
+            el("span", { className: "account-cooldown-label" }, rateLimited ? "429 限流冷却中" : "账号冷却中"),
+            el(
+              "strong",
+              {
+                className: "account-cooldown-timer",
+                dataset: {
+                  cooldownUntil: String(acc.effectiveCooldownUntil),
+                  countdownPrefix: "",
+                },
+              },
+              formatCountdown(acc.effectiveCooldownUntil),
+            ),
+          ),
+          el("span", { className: "hint" }, `预计 ${formatDateTime(acc.effectiveCooldownUntil)} 自动恢复`),
+        )
+      : null;
 
     const mode = state.settings?.budgetFallbackMode || "vibe_then_api";
     const bucketChip =
@@ -502,6 +562,7 @@ function renderAccounts() {
           el("span", { className: "hint" }, "启用"),
         ),
       ),
+      cooldownPanel,
       buildMeter("Vibe Code 额度", acc.vibe, Boolean(acc.budgetError)),
       buildMeter("Studio / API 额度", acc.apiMeter, Boolean(acc.budgetError)),
       acc.budgetError ? el("div", { className: "field-error" }, `额度读取错误: ${acc.budgetError}`) : null,
@@ -1392,7 +1453,7 @@ function populateSettingsForm(settings) {
   setRadio("budgetFallbackMode", settings.budgetFallbackMode || "vibe_then_api");
 
   $("set-stickySession").checked = settings.stickySession !== false;
-  $("set-maxConcurrentPerAccount").value = String(settings.maxConcurrentPerAccount ?? 10);
+  $("set-maxConcurrentPerAccount").value = String(settings.maxConcurrentPerAccount ?? 8);
   $("set-replayReasoning").checked = settings.replayReasoning !== false;
   $("set-sendAffinity").checked = settings.sendAffinity !== false;
   $("set-bypassRewrite").checked = settings.bypassRewrite === true;

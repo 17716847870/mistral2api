@@ -157,6 +157,26 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
     assert.ok(next.candidates.every((c) => c.account.id === a2.id));
   });
 
+  it("captures minute RPM and TPM headers returned by the upstream", () => {
+    const { store, pool } = setupPool();
+    const account = store.createAccount({ name: "Minute Limits", apiKey: "key-minute" });
+
+    pool.captureLimits(account.id, {
+      "x-ratelimit-limit-req-minute": "1333",
+      "x-ratelimit-remaining-req-minute": "1264",
+      "x-ratelimit-limit-tokens-minute": "10000000",
+      "x-ratelimit-remaining-tokens-minute": "9975000",
+      "x-ratelimit-tokens-query-cost": "13",
+    });
+
+    const limits = pool.getAccountLimits(account.id);
+    assert.equal(limits.rpm.limit, 1333);
+    assert.equal(limits.rpm.remaining, 1264);
+    assert.equal(limits.tpm.limit, 10_000_000);
+    assert.equal(limits.tpm.remaining, 9_975_000);
+    assert.equal(limits.status, 200);
+  });
+
   it("clears stale account errors and cooldown after a successful request", () => {
     const { store, pool } = setupPool();
     const account = store.createAccount({ name: "Recovering", apiKey: "key-recovering" });

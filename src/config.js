@@ -11,7 +11,7 @@ export const DEFAULT_GATEWAY_SETTINGS = {
   defaultBaseURL: DEFAULT_BASE_URL,
   routingStrategy: "smart", // "smart" | "least_busy" | "round_robin" | "lowest_usage"
   stickySession: true,
-  maxConcurrentPerAccount: 10, // soft concurrency cap per account (0 = unlimited)
+  maxConcurrentPerAccount: 8, // soft concurrency cap per account (0 = unlimited)
   firstTokenTimeoutSec: 30, // streaming pre-first-chunk failover timeout in seconds (0 = disabled)
   nonStreamHeadersTimeoutSec: 120, // non-stream upstream response-header timeout in seconds (0 = disabled)
   logRetentionDays: 7, // auto-prune request_logs older than N days (0 = keep forever)

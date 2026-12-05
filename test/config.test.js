@@ -3,6 +3,13 @@ import { describe, it } from "node:test";
 import { DEFAULT_GATEWAY_SETTINGS, normalizeGatewaySettings } from "../src/config.js";
 import { resolveAttemptTimeoutMs } from "../src/proxy.js";
 
+describe("gateway concurrency settings", () => {
+  it("uses an 8-request default soft cap per account", () => {
+    assert.equal(DEFAULT_GATEWAY_SETTINGS.maxConcurrentPerAccount, 8);
+    assert.equal(normalizeGatewaySettings({}).maxConcurrentPerAccount, 8);
+  });
+});
+
 describe("gateway timeout settings", () => {
   it("uses independent 30s stream and 120s non-stream defaults", () => {
     assert.equal(DEFAULT_GATEWAY_SETTINGS.firstTokenTimeoutSec, 30);

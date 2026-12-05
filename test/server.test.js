@@ -352,6 +352,11 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
     const chatJson = await chatRes.json();
     assert.equal(chatJson.choices[0].message.reasoning_content, "brief thought");
     assert.equal(chatJson.choices[0].message.content, "Hello from non-stream!");
+    // The overview must carry the 429 cooldown deadline so the dashboard can count it down live.
+    const overviewAfter429 = await fetch(`${appBase}/api/overview`, { headers: { cookie } }).then((r) => r.json());
+    const cooledAccount = overviewAfter429.pool.accounts.find((account) => account.id === acc1.id);
+    assert.equal(cooledAccount.cooldownReason, "429 RATE_LIMIT");
+    assert.ok(cooledAccount.effectiveCooldownUntil > Date.now());
 
     // 8. Streaming SSE chat completion (should hit Backup-2 directly via session stickiness & cooled-down acc1)
     const streamRes = await fetch(`${appBase}/v1/chat/completions`, {
