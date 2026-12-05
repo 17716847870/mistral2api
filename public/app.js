@@ -18,6 +18,8 @@ const state = {
   settings: null,
   pkceTargetAccountId: "",
   pkceAbort: null,
+  accountTestAccountId: "",
+  accountTestGeneration: 0,
 };
 
 const AUTO_REFRESH_MS = Object.freeze({ accounts: 10_000, usage: 5_000 });
@@ -554,6 +556,15 @@ function renderAccounts() {
           {
             type: "button",
             className: "btn btn-sm",
+            onClick: () => openAccountTestDialog(acc),
+          },
+          "测试",
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-sm",
             onClick: () => openPkceDialog(acc.id, acc.name),
           },
           "PKCE 续签",
@@ -654,6 +665,76 @@ function openAccountDialog(existing = null) {
   $("acc-priority").value = String(isEdit ? existing.priority : 100);
   $("acc-form-error").textContent = "";
   dlg.showModal();
+}
+
+async function openAccountTestDialog(acc) {
+  const dlg = $("account-test-dialog");
+  const select = $("account-test-model");
+  const submit = $("account-test-submit");
+  const errNode = $("account-test-error");
+  const hintNode = $("account-test-model-hint");
+  const generation = ++state.accountTestGeneration;
+
+  state.accountTestAccountId = acc.id;
+  $("account-test-account-name").textContent = acc.name;
+  $("account-test-bucket").textContent =
+    acc.activeBucket === "api" ? "Studio / API" : "Vibe Code";
+  $("account-test-result").hidden = true;
+  $("account-test-status").textContent = "—";
+  $("account-test-first-token").textContent = "—";
+  $("account-test-latency").textContent = "—";
+  $("account-test-preview").textContent = "—";
+  errNode.textContent = "";
+  hintNode.textContent = "正在读取该账号的模型目录…";
+  clearNode(select);
+  select.append(el("option", { value: "" }, "正在加载模型…"));
+  select.disabled = true;
+  submit.disabled = true;
+  submit.textContent = "开始流式测试";
+  dlg.showModal();
+
+  let models = Array.isArray(acc.servedModels)
+    ? acc.servedModels.filter((id) => typeof id === "string" && id.trim().length > 0)
+    : [];
+  let usedFallback = false;
+  let loadError = "";
+
+  if (models.length === 0) {
+    try {
+      const data = await api("/api/models");
+      models = (data.models || [])
+        .filter((model) => model.enabled === true && typeof model.id === "string")
+        .map((model) => model.id);
+      usedFallback = true;
+    } catch (err) {
+      loadError = err.message;
+    }
+  }
+
+  if (generation !== state.accountTestGeneration) return;
+
+  models = [...new Set(models.map((id) => id.trim()).filter(Boolean))].sort((a, b) =>
+    a.localeCompare(b, "en"),
+  );
+  clearNode(select);
+
+  if (models.length === 0) {
+    select.append(el("option", { value: "" }, "没有可用模型"));
+    submit.disabled = true;
+    hintNode.textContent = "请先点击账号卡片上的「同步模型」，再重新打开测试。";
+    if (loadError) errNode.textContent = "模型目录读取失败：" + loadError;
+    return;
+  }
+
+  for (const id of models) {
+    select.append(el("option", { value: id }, id));
+  }
+  select.disabled = false;
+  submit.disabled = false;
+  hintNode.textContent = usedFallback
+    ? "该账号尚未同步模型，已改用全局已启用模型；测试仍只请求当前账号，不会自动切号。"
+    : "已读取该账号的 " + models.length + " 个模型；测试只请求当前账号，不会自动切号。";
+  select.focus();
 }
 
 async function handleAccountFormSubmit(e) {
@@ -1365,6 +1446,52 @@ function wireEvents() {
   });
   $("btn-pkce-add").addEventListener("click", () => openPkceDialog("", ""));
   $("account-form").addEventListener("submit", handleAccountFormSubmit);
+  $("account-test-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const accountId = state.accountTestAccountId;
+    const generation = state.accountTestGeneration;
+    const model = $("account-test-model").value;
+    const errNode = $("account-test-error");
+    const resultNode = $("account-test-result");
+    const btn = $("account-test-submit");
+
+    errNode.textContent = "";
+    resultNode.hidden = true;
+    if (!accountId) {
+      errNode.textContent = "测试账号已失效，请重新打开测试窗口。";
+      return;
+    }
+    if (!model) {
+      errNode.textContent = "请选择一个测试模型。";
+      return;
+    }
+
+    btn.disabled = true;
+    btn.textContent = "流式测试中…";
+    try {
+      const res = await api("/api/accounts/" + encodeURIComponent(accountId) + "/test-stream", {
+        method: "POST",
+        body: JSON.stringify({ model }),
+      });
+      if (generation !== state.accountTestGeneration) return;
+
+      resultNode.hidden = false;
+      $("account-test-status").textContent = res.status > 0 ? String(res.status) : "—";
+      $("account-test-first-token").textContent =
+        Number(res.firstTokenMs) > 0 ? res.firstTokenMs + "ms" : "—";
+      $("account-test-latency").textContent =
+        Number(res.latencyMs) > 0 ? res.latencyMs + "ms" : "—";
+      $("account-test-preview").textContent = res.preview || "—";
+      if (!res.ok) errNode.textContent = res.error || "流式测试失败。";
+    } catch (err) {
+      if (generation === state.accountTestGeneration) errNode.textContent = err.message;
+    } finally {
+      if (generation === state.accountTestGeneration) {
+        btn.disabled = false;
+        btn.textContent = "开始流式测试";
+      }
+    }
+  });
   $("batch-import-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const errNode = $("batch-import-error");

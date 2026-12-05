@@ -935,6 +935,84 @@ dialog::backdrop {
   gap: 0.5rem;
   padding-block-start: 0.25rem;
 }
+.account-test-context {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0.75rem;
+  padding: 0.75rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+}
+
+.account-test-context > div {
+  display: grid;
+  gap: 0.22rem;
+  min-inline-size: 0;
+}
+
+.account-test-context strong {
+  overflow-wrap: anywhere;
+  font-size: 0.9rem;
+}
+
+.account-test-result {
+  display: grid;
+  gap: 0.8rem;
+  padding: 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+}
+
+.account-test-result[hidden] {
+  display: none;
+}
+
+.account-test-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.55rem;
+}
+
+.account-test-metric {
+  display: grid;
+  gap: 0.2rem;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+
+.account-test-metric span,
+.account-test-preview-wrap > .hint {
+  font-size: 0.75rem;
+}
+
+.account-test-metric strong {
+  font-size: 0.92rem;
+}
+
+.account-test-preview-wrap {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.account-test-preview {
+  margin: 0;
+  padding: 0.7rem 0.8rem;
+  max-block-size: 220px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 0.84rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 .pkce-status {
   padding: 0.7rem 0.85rem;

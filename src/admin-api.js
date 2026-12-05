@@ -1,4 +1,5 @@
-import { buildMergedCatalogue } from "./catalogue.js";
+import { runAccountStreamTest } from "./account-test.js";
+import { buildMergedCatalogue, resolveModelEntry } from "./catalogue.js";
 import { APP_VERSION } from "./config.js";
 
 export function sendJson(res, status, body, extraHeaders = {}) {
@@ -264,11 +265,12 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
       return;
     }
 
-    const accountActionMatch = /^\/api\/accounts\/([^/]+)\/(refresh-budget|discover|clear-cooldown)$/.exec(pathname);
+    const accountActionMatch = /^\/api\/accounts\/([^/]+)\/(refresh-budget|discover|clear-cooldown|test-stream)$/.exec(pathname);
     if (accountActionMatch && method === "POST") {
       const accountId = decodeURIComponent(accountActionMatch[1]);
       const action = accountActionMatch[2];
-      if (!store.getAccount(accountId)) {
+      const account = store.getAccount(accountId, { includeSecrets: true });
+      if (!account) {
         sendJson(res, 404, { error: "Account not found." });
         return;
       }
@@ -287,6 +289,25 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
         pool.clearBucketCooldowns(accountId);
         const account = store.clearAccountCooldown(accountId);
         sendJson(res, 200, { ok: true, account });
+        return;
+      }
+      if (action === "test-stream") {
+        const modelId = typeof body?.model === "string" ? body.model.trim() : "";
+        if (!modelId) {
+          sendJson(res, 400, { error: "Field `model` is required." });
+          return;
+        }
+        const settings = store.getSettings();
+        const summaryAccount = pool.getPoolSummary().accounts.find((item) => item.id === accountId);
+        const bucket = summaryAccount?.activeBucket === "api" ? "api" : "vibe";
+        const result = await runAccountStreamTest({
+          account,
+          modelId,
+          modelEntry: resolveModelEntry(modelId, store.listStoredModels()),
+          settings,
+          bucket,
+        });
+        sendJson(res, 200, result);
         return;
       }
     }

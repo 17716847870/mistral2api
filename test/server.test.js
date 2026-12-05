@@ -261,6 +261,7 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
       body: JSON.stringify({ name: "Backup-2", apiKey: "vibe-key-2", baseURL: `${mockBase}/v1`, priority: 20 }),
     });
     assert.equal(acc2Res.status, 201);
+    const acc2 = (await acc2Res.json()).account;
 
     // 4. Full PKCE flow adds a third account automatically
     const pkceStart = await fetch(`${appBase}/api/pkce/start`, {
@@ -282,6 +283,28 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
     const disc = await fetch(`${appBase}/api/models/discover`, { method: "POST", headers: adminHeaders }).then((r) => r.json());
     assert.equal(disc.ok, true);
     assert.ok(disc.models.some((m) => m.id === "mistral-brand-new-2612"));
+
+    // 5b. Per-account stream test bypasses pool routing and only hits the selected account.
+    const testHitsBefore = mockState.chatHits.length;
+    const accountTest = await fetch(
+      `${appBase}/api/accounts/${encodeURIComponent(acc2.id)}/test-stream`,
+      {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ model: "deepseek-v4-1-flash-1017" }),
+      },
+    ).then((r) => r.json());
+    assert.equal(accountTest.ok, true);
+    assert.equal(accountTest.status, 200);
+    assert.equal(accountTest.accountId, acc2.id);
+    assert.equal(accountTest.bucket, "vibe");
+    assert.ok(accountTest.firstTokenMs > 0);
+    assert.ok(accountTest.latencyMs > 0);
+    assert.match(accountTest.preview, /Hello from stream!/);
+    const testHits = mockState.chatHits.slice(testHitsBefore);
+    assert.equal(testHits.length, 1);
+    assert.equal(testHits[0].key, "vibe-key-2");
+    assert.equal(testHits[0].body.stream, true);
 
     // 6. Create a Gateway Proxy API Key and verify it remains copyable from list
     const keyCreated = await fetch(`${appBase}/api/api-keys`, {

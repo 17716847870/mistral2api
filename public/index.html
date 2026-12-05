@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>Mistral Vibe Gateway</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/styles.css?v=3">
+  <link rel="stylesheet" href="/styles.css?v=4">
 </head>
 <body>
   <div id="live-status" class="visually-hidden" role="status" aria-live="polite"></div>
@@ -517,6 +517,63 @@
     </form>
   </dialog>
 
+  <!-- Dialog: Account Streaming Test -->
+  <dialog id="account-test-dialog" closedby="any" aria-labelledby="account-test-title">
+    <form id="account-test-form" class="dialog-body stack-md">
+      <div class="dialog-header">
+        <h1 id="account-test-title" class="dialog-title">账号流式测试</h1>
+        <button type="button" class="icon-btn" data-close-dialog="account-test-dialog" aria-label="关闭">✕</button>
+      </div>
+
+      <div class="account-test-context">
+        <div>
+          <span class="hint">测试账号</span>
+          <strong id="account-test-account-name">—</strong>
+        </div>
+        <div>
+          <span class="hint">当前额度桶</span>
+          <strong id="account-test-bucket">—</strong>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="account-test-model">测试模型</label>
+        <select id="account-test-model" required>
+          <option value="">正在加载模型…</option>
+        </select>
+        <span id="account-test-model-hint" class="hint">只会请求当前账号，不会走账号池自动切换。</span>
+      </div>
+
+      <div id="account-test-result" class="account-test-result" hidden aria-live="polite">
+        <div class="account-test-metrics">
+          <div class="account-test-metric">
+            <span>HTTP 状态</span>
+            <strong id="account-test-status" class="tabular">—</strong>
+          </div>
+          <div class="account-test-metric">
+            <span>首字耗时</span>
+            <strong id="account-test-first-token" class="tabular">—</strong>
+          </div>
+          <div class="account-test-metric">
+            <span>总耗时</span>
+            <strong id="account-test-latency" class="tabular">—</strong>
+          </div>
+        </div>
+        <div class="account-test-preview-wrap">
+          <span class="hint">响应预览</span>
+          <pre id="account-test-preview" class="account-test-preview">—</pre>
+        </div>
+      </div>
+
+      <div id="account-test-error" class="field-error" role="alert"></div>
+
+      <div class="dialog-actions">
+        <button type="button" class="btn" data-close-dialog="account-test-dialog">关闭</button>
+        <button type="submit" id="account-test-submit" class="btn btn-primary">开始流式测试</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- Dialog: PKCE Browser Sign-In -->
   <dialog id="pkce-dialog" closedby="closerequest" aria-labelledby="pkce-dialog-title">
     <div class="dialog-body stack-md">
@@ -622,6 +679,6 @@
     </form>
   </dialog>
 
-  <script type="module" src="/app.js?v=6"></script>
+  <script type="module" src="/app.js?v=7"></script>
 </body>
 </html>
