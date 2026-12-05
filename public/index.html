@@ -97,7 +97,7 @@
         <div class="section-header">
           <div>
             <h2>Mistral 账号池与额度</h2>
-            <p class="muted">支持多账号轮询、会话粘性缓存与 429 / 额度耗尽自动故障转移。</p>
+            <p class="muted">支持多账号轮询、会话粘性缓存与 429 / 额度耗尽自动故障转移。页面每 10 秒自动刷新。</p>
           </div>
           <div class="btn-row">
             <button type="button" id="btn-pkce-add" class="btn btn-primary">Mistral 浏览器登录 (PKCE)</button>
@@ -161,7 +161,7 @@
         <div class="section-header">
           <div>
             <h2>用量与成本统计</h2>
-            <p class="muted">所有经由 `/v1/chat/completions` 的请求均自动按模型目录单价落盘到 SQLite。</p>
+            <p class="muted">所有经由 `/v1/chat/completions` 的请求均自动按模型目录单价落盘到 SQLite。数据每 5 秒自动刷新。</p>
           </div>
           <div class="btn-row">
             <div class="segmented" role="group" aria-label="统计时间范围" id="usage-range-group">
@@ -187,6 +187,7 @@
                     <th scope="col">请求</th>
                     <th scope="col">总 Token</th>
                     <th scope="col">缓存读取</th>
+                    <th scope="col">缓存命中率</th>
                     <th scope="col">估算成本</th>
                   </tr>
                 </thead>
@@ -204,6 +205,7 @@
                     <th scope="col">账号</th>
                     <th scope="col">成功 / 总数</th>
                     <th scope="col">总 Token</th>
+                    <th scope="col">缓存命中率</th>
                     <th scope="col">估算成本</th>
                   </tr>
                 </thead>
@@ -222,6 +224,7 @@
                   <th scope="col">Session ID</th>
                   <th scope="col">请求数</th>
                   <th scope="col">输入 / 缓存 / 输出</th>
+                  <th scope="col">缓存命中率</th>
                   <th scope="col">估算成本</th>
                   <th scope="col">最近活跃</th>
                 </tr>
@@ -232,7 +235,18 @@
         </div>
 
         <div class="card stack-sm">
-          <h3 id="usage-recent-caption">最近请求明细</h3>
+          <div class="section-header compact-header">
+            <div>
+              <h3 id="usage-recent-caption">最近请求明细</h3>
+              <p id="usage-recent-status" class="hint">每页 20 条 · 每 5 秒自动刷新</p>
+            </div>
+            <div class="btn-row pagination-controls" aria-label="最近请求分页">
+              <button type="button" id="usage-recent-newest" class="btn btn-sm" disabled>回到最新</button>
+              <button type="button" id="usage-recent-prev" class="btn btn-sm" disabled>上一页</button>
+              <span id="usage-recent-page" class="hint tabular">第 1 / 1 页</span>
+              <button type="button" id="usage-recent-next" class="btn btn-sm" disabled>下一页</button>
+            </div>
+          </div>
           <div tabindex="0" role="region" aria-labelledby="usage-recent-caption" class="table-wrapper">
             <table class="data-table compact">
               <thead>
@@ -243,6 +257,7 @@
                   <th scope="col">模型</th>
                   <th scope="col">耗时</th>
                   <th scope="col">Token (缓存)</th>
+                  <th scope="col">缓存命中率</th>
                   <th scope="col">成本</th>
                 </tr>
               </thead>

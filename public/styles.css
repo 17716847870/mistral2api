@@ -295,6 +295,10 @@ h3 {
   flex-wrap: wrap;
 }
 
+.pagination-controls {
+  justify-content: flex-end;
+}
+
 /* Stat Grid */
 .stat-grid {
   display: grid;

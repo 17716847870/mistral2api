@@ -51,6 +51,55 @@ function safeJsonParse(raw, fallback) {
   }
 }
 
+function calculateCacheHitRate(inputTokens, cacheReadTokens) {
+  const promptTotal = Number(inputTokens) + Number(cacheReadTokens);
+  if (!Number.isFinite(promptTotal) || promptTotal <= 0) return 0;
+  return Math.min(1, Math.max(0, Number(cacheReadTokens) / promptTotal));
+}
+
+function normalizeUsageTotals(row) {
+  const inputTokens = Number(row?.input_tokens ?? 0);
+  const cacheReadTokens = Number(row?.cache_read_tokens ?? 0);
+  const outputTokens = Number(row?.output_tokens ?? 0);
+  const totalTokens = Number(row?.total_tokens ?? 0);
+  return {
+    requests: Number(row?.requests ?? 0),
+    successRequests: Number(row?.success_requests ?? 0),
+    errorRequests: Number(row?.error_requests ?? 0),
+    inputTokens,
+    cacheReadTokens,
+    outputTokens,
+    totalTokens,
+    cacheHitRate: calculateCacheHitRate(inputTokens, cacheReadTokens),
+    costUsd: Number(row?.cost_usd ?? 0),
+    unpricedTokens: Number(row?.unpriced_tokens ?? 0),
+    avgLatencyMs: Math.round(Number(row?.avg_latency_ms ?? 0)),
+  };
+}
+
+function normalizeRequestLog(r) {
+  const inputTokens = Number(r.input_tokens);
+  const cacheReadTokens = Number(r.cache_read_tokens);
+  return {
+    id: Number(r.id),
+    createdAt: Number(r.created_at),
+    sessionId: r.session_id,
+    accountId: r.account_id,
+    accountName: r.account_name,
+    model: r.model,
+    stream: r.stream === 1,
+    status: Number(r.status),
+    latencyMs: Number(r.latency_ms),
+    inputTokens,
+    cacheReadTokens,
+    outputTokens: Number(r.output_tokens),
+    totalTokens: Number(r.total_tokens),
+    cacheHitRate: calculateCacheHitRate(inputTokens, cacheReadTokens),
+    costUsd: Number(r.cost_usd),
+    error: r.error,
+  };
+}
+
 export class GatewayStore {
   constructor(config) {
     this.config = config;
@@ -622,11 +671,10 @@ export class GatewayStore {
       );
   }
 
-  getUsageSummary({ sinceMs = 0, limitRecent = 40, limitSessions = 12 } = {}) {
+  getUsageTotals({ sinceMs = 0 } = {}) {
     const where = sinceMs > 0 ? "WHERE created_at >= ?" : "";
     const args = sinceMs > 0 ? [sinceMs] : [];
-
-    const totalsRow = this.db
+    const row = this.db
       .prepare(
         `SELECT
           COUNT(*) AS requests,
@@ -642,6 +690,13 @@ export class GatewayStore {
          FROM request_logs ${where}`,
       )
       .get(...args);
+    return { currency: "USD", totals: normalizeUsageTotals(row) };
+  }
+
+  getUsageSummary({ sinceMs = 0, limitRecent = 40, limitSessions = 12 } = {}) {
+    const where = sinceMs > 0 ? "WHERE created_at >= ?" : "";
+    const args = sinceMs > 0 ? [sinceMs] : [];
+    const totals = this.getUsageTotals({ sinceMs }).totals;
 
     const byModel = this.db
       .prepare(
@@ -666,6 +721,7 @@ export class GatewayStore {
         cacheReadTokens: Number(r.cache_read_tokens),
         outputTokens: Number(r.output_tokens),
         totalTokens: Number(r.total_tokens),
+        cacheHitRate: calculateCacheHitRate(r.input_tokens, r.cache_read_tokens),
         costUsd: Number(r.cost_usd),
       }));
 
@@ -676,6 +732,7 @@ export class GatewayStore {
           MAX(account_name) AS account_name,
           COUNT(*) AS requests,
           SUM(CASE WHEN status >= 200 AND status < 300 THEN 1 ELSE 0 END) AS success_requests,
+          COALESCE(SUM(input_tokens), 0) AS input_tokens,
           COALESCE(SUM(total_tokens), 0) AS total_tokens,
           COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
           COALESCE(SUM(cost_usd), 0) AS cost_usd
@@ -690,8 +747,10 @@ export class GatewayStore {
         accountName: r.account_name || r.account_id || "—",
         requests: Number(r.requests),
         successRequests: Number(r.success_requests),
+        inputTokens: Number(r.input_tokens),
         totalTokens: Number(r.total_tokens),
         cacheReadTokens: Number(r.cache_read_tokens),
+        cacheHitRate: calculateCacheHitRate(r.input_tokens, r.cache_read_tokens),
         costUsd: Number(r.cost_usd),
       }));
 
@@ -721,6 +780,7 @@ export class GatewayStore {
         cacheReadTokens: Number(r.cache_read_tokens),
         outputTokens: Number(r.output_tokens),
         totalTokens: Number(r.total_tokens),
+        cacheHitRate: calculateCacheHitRate(r.input_tokens, r.cache_read_tokens),
         costUsd: Number(r.cost_usd),
       }));
 
@@ -731,49 +791,45 @@ export class GatewayStore {
          LIMIT ?`,
       )
       .all(...args, limitRecent)
-      .map((r) => ({
-        id: Number(r.id),
-        createdAt: Number(r.created_at),
-        sessionId: r.session_id,
-        accountId: r.account_id,
-        accountName: r.account_name,
-        model: r.model,
-        stream: r.stream === 1,
-        status: Number(r.status),
-        latencyMs: Number(r.latency_ms),
-        inputTokens: Number(r.input_tokens),
-        cacheReadTokens: Number(r.cache_read_tokens),
-        outputTokens: Number(r.output_tokens),
-        totalTokens: Number(r.total_tokens),
-        costUsd: Number(r.cost_usd),
-        error: r.error,
-      }));
-
-    const inputTokens = Number(totalsRow?.input_tokens ?? 0);
-    const cacheReadTokens = Number(totalsRow?.cache_read_tokens ?? 0);
-    const outputTokens = Number(totalsRow?.output_tokens ?? 0);
-    const totalTokens = Number(totalsRow?.total_tokens ?? 0);
-    const promptTotal = inputTokens + cacheReadTokens;
+      .map(normalizeRequestLog);
 
     return {
       currency: "USD",
-      totals: {
-        requests: Number(totalsRow?.requests ?? 0),
-        successRequests: Number(totalsRow?.success_requests ?? 0),
-        errorRequests: Number(totalsRow?.error_requests ?? 0),
-        inputTokens,
-        cacheReadTokens,
-        outputTokens,
-        totalTokens,
-        cacheHitRate: promptTotal > 0 ? cacheReadTokens / promptTotal : 0,
-        costUsd: Number(totalsRow?.cost_usd ?? 0),
-        unpricedTokens: Number(totalsRow?.unpriced_tokens ?? 0),
-        avgLatencyMs: Math.round(Number(totalsRow?.avg_latency_ms ?? 0)),
-      },
+      totals,
       byModel,
       byAccount,
       bySession,
       recent,
+    };
+  }
+
+  getRecentRequests({ sinceMs = 0, page = 1, pageSize = 20 } = {}) {
+    const safePageSize = Math.min(100, Math.max(10, Math.round(Number(pageSize) || 20)));
+    const requestedPage = Math.max(1, Math.round(Number(page) || 1));
+    const where = sinceMs > 0 ? "WHERE created_at >= ?" : "";
+    const args = sinceMs > 0 ? [sinceMs] : [];
+    const total = Number(
+      this.db.prepare(`SELECT COUNT(*) AS total FROM request_logs ${where}`).get(...args)?.total ?? 0,
+    );
+    const totalPages = Math.max(1, Math.ceil(total / safePageSize));
+    const currentPage = Math.min(requestedPage, totalPages);
+    const offset = (currentPage - 1) * safePageSize;
+    const items = this.db
+      .prepare(
+        `SELECT * FROM request_logs ${where}
+         ORDER BY created_at DESC, id DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...args, safePageSize, offset)
+      .map(normalizeRequestLog);
+    return {
+      items,
+      total,
+      page: currentPage,
+      pageSize: safePageSize,
+      totalPages,
+      hasPrev: currentPage > 1,
+      hasNext: currentPage < totalPages,
     };
   }
 
@@ -807,6 +863,7 @@ export class GatewayStore {
         total: Number(row?.total_tokens ?? 0),
       },
       cost: Number(row?.cost_usd ?? 0),
+      cacheHitRate: calculateCacheHitRate(row?.input_tokens, row?.cache_read_tokens),
       unpricedTokens: Number(row?.unpriced_tokens ?? 0),
       models,
     };

@@ -354,10 +354,24 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
     assert.equal(usage.totals.requests, 2);
     assert.equal(usage.totals.successRequests, 2);
     assert.equal(usage.totals.cacheReadTokens, 1600);
+    assert.ok(Math.abs(usage.totals.cacheHitRate - 1600 / 3000) < 1e-9);
+    assert.ok(Math.abs(usage.byModel[0].cacheHitRate - 1600 / 3000) < 1e-9);
+    assert.ok(Math.abs(usage.byAccount[0].cacheHitRate - 1600 / 3000) < 1e-9);
+    assert.ok(Math.abs(usage.bySession[0].cacheHitRate - 1600 / 3000) < 1e-9);
     assert.ok(usage.totals.costUsd > 0);
+
+    const recentPage = await fetch(`${appBase}/api/usage/recent?range=24h&page=1&pageSize=10`, {
+      headers: { cookie },
+    }).then((r) => r.json());
+    assert.equal(recentPage.total, 2);
+    assert.equal(recentPage.items.length, 2);
+    assert.equal(recentPage.page, 1);
+    assert.equal(recentPage.totalPages, 1);
+    assert.deepEqual(recentPage.items.map((item) => item.cacheHitRate).sort((a, b) => a - b), [0.5, 0.6]);
 
     const sessCost = await fetch(`${appBase}/api/session-cost?sessionId=sess-e2e-42`, { headers: { cookie } }).then((r) => r.json());
     assert.equal(sessCost.requests, 2);
+    assert.ok(Math.abs(sessCost.cacheHitRate - 1600 / 3000) < 1e-9);
     assert.deepEqual(sessCost.models, ["deepseek-v4-1-flash-1017"]);
 
     // 10. Simulate live 402 on Vibe Code -> automatic fallback to Studio/API bucket (no metadata.call_source)

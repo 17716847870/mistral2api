@@ -9,6 +9,9 @@ const state = {
   modelFilter: "",
   usageRange: "7d",
   usage: null,
+  usageRecent: null,
+  usageRecentPage: 1,
+  usageRecentPageSize: 20,
   keys: [],
   revealedKeyIds: new Set(),
   keysMeta: { staticKeyCount: 0, allowUnauthenticatedProxy: false },
@@ -16,6 +19,12 @@ const state = {
   pkceTargetAccountId: "",
   pkceAbort: null,
 };
+
+const AUTO_REFRESH_MS = Object.freeze({ accounts: 10_000, usage: 5_000 });
+const autoRefreshTimers = { accounts: null, usage: null };
+let accountLoadPromise = null;
+let usageLoadInFlight = false;
+let usageLoadSequence = 0;
 
 /* --- Safe DOM & Formatting Helpers --------------------------------------- */
 
@@ -64,6 +73,11 @@ function formatCost(value) {
   if (typeof value !== "number" || !Number.isFinite(value)) return "—";
   if (value > 0 && value < 0.005) return "<$0.01";
   return "$" + value.toFixed(2);
+}
+
+function formatPercent(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  return `${(value * 100).toFixed(1)}%`;
 }
 
 function formatPrice(value) {
@@ -218,6 +232,7 @@ function installSecretToggles() {
 /* --- View Switching ------------------------------------------------------ */
 
 function enterLoginView() {
+  stopAutoRefresh();
   state.authenticated = false;
   $("app-view").hidden = true;
   $("login-view").hidden = false;
@@ -230,6 +245,36 @@ function enterAppView() {
   $("app-view").hidden = false;
   $("openai-endpoint-hint").textContent = `${window.location.origin}/v1`;
   renderConnectSnippet();
+  startAutoRefresh();
+}
+
+function stopAutoRefresh() {
+  for (const name of Object.keys(autoRefreshTimers)) {
+    if (autoRefreshTimers[name] !== null) {
+      window.clearInterval(autoRefreshTimers[name]);
+      autoRefreshTimers[name] = null;
+    }
+  }
+}
+
+function startAutoRefresh() {
+  stopAutoRefresh();
+  autoRefreshTimers.accounts = window.setInterval(() => {
+    if (state.authenticated && state.activeTab === "accounts" && !document.hidden) {
+      void loadOverviewAndAccounts({ silent: true });
+    }
+  }, AUTO_REFRESH_MS.accounts);
+  autoRefreshTimers.usage = window.setInterval(() => {
+    if (state.authenticated && state.activeTab === "usage" && !document.hidden) {
+      void loadUsage({ silent: true, background: true });
+    }
+  }, AUTO_REFRESH_MS.usage);
+}
+
+function refreshActiveTab() {
+  if (!state.authenticated || document.hidden) return;
+  if (state.activeTab === "accounts") void loadOverviewAndAccounts({ silent: true });
+  if (state.activeTab === "usage") void loadUsage({ silent: true, background: true });
 }
 
 function switchTab(tab) {
@@ -312,7 +357,7 @@ function renderOverview() {
   const aggCur = data.pool.aggregatedBudget?.currency || "USD";
   const u24 = data.usage24h;
   const u7 = data.usage7d;
-  const hit24 = `${Math.round((u24.cacheHitRate || 0) * 100)}%`;
+  const hit24 = formatPercent(u24.cacheHitRate);
 
   grid.append(
     el(
@@ -570,16 +615,24 @@ function renderAccounts() {
   }
 }
 
-async function loadOverviewAndAccounts() {
+async function loadOverviewAndAccounts({ silent = false } = {}) {
+  if (accountLoadPromise) return accountLoadPromise;
+  accountLoadPromise = (async () => {
+    try {
+      const data = await api("/api/overview");
+      state.overview = data;
+      state.accounts = data.pool.accounts || [];
+      state.settings = data.settings;
+      renderOverview();
+      renderAccounts();
+    } catch (err) {
+      if (!silent) showBanner(err.message, "error");
+    }
+  })();
   try {
-    const data = await api("/api/overview");
-    state.overview = data;
-    state.accounts = data.pool.accounts || [];
-    state.settings = data.settings;
-    renderOverview();
-    renderAccounts();
-  } catch (err) {
-    showBanner(err.message, "error");
+    return await accountLoadPromise;
+  } finally {
+    accountLoadPromise = null;
   }
 }
 
@@ -826,7 +879,7 @@ function renderUsage() {
   const data = state.usage;
   if (!data) return;
   const t = data.totals;
-  const hitPct = `${Math.round((t.cacheHitRate || 0) * 100)}%`;
+  const hitPct = formatPercent(t.cacheHitRate);
 
   const stats = $("usage-stats");
   clearNode(stats);
@@ -843,7 +896,18 @@ function renderUsage() {
       { className: "stat-tile" },
       el("span", { className: "stat-label" }, "总 Token"),
       el("span", { className: "stat-value" }, formatTokens(t.totalTokens)),
-      el("span", { className: "hint" }, `缓存命中率 ${hitPct}`),
+      el("span", { className: "hint" }, `输入 ${formatTokens(t.inputTokens + t.cacheReadTokens)} · 输出 ${formatTokens(t.outputTokens)}`),
+    ),
+    el(
+      "div",
+      { className: "stat-tile" },
+      el("span", { className: "stat-label" }, "缓存命中率"),
+      el("span", { className: "stat-value" }, hitPct),
+      el(
+        "span",
+        { className: "hint" },
+        `缓存 ${formatTokens(t.cacheReadTokens)} ÷ 输入 ${formatTokens(t.inputTokens + t.cacheReadTokens)}`,
+      ),
     ),
     el(
       "div",
@@ -864,12 +928,11 @@ function renderUsage() {
       ),
     ),
   );
-
   // By model
   const mBody = $("usage-models-tbody");
   clearNode(mBody);
   if (data.byModel.length === 0) {
-    mBody.append(el("tr", null, el("td", { colSpan: 5, className: "empty-state" }, "暂无记录")));
+    mBody.append(el("tr", null, el("td", { colSpan: 6, className: "empty-state" }, "暂无记录")));
   } else {
     for (const r of data.byModel) {
       mBody.append(
@@ -880,6 +943,7 @@ function renderUsage() {
           el("td", { dataset: { label: "请求" }, className: "tabular" }, r.requests),
           el("td", { dataset: { label: "总 Token" }, className: "tabular" }, formatTokens(r.totalTokens)),
           el("td", { dataset: { label: "缓存读取" }, className: "tabular" }, formatTokens(r.cacheReadTokens)),
+          el("td", { dataset: { label: "缓存命中率" }, className: "tabular" }, formatPercent(r.cacheHitRate)),
           el("td", { dataset: { label: "估算成本" }, className: "tabular" }, `≈${formatCost(r.costUsd)}`),
         ),
       );
@@ -890,7 +954,7 @@ function renderUsage() {
   const aBody = $("usage-accounts-tbody");
   clearNode(aBody);
   if (data.byAccount.length === 0) {
-    aBody.append(el("tr", null, el("td", { colSpan: 4, className: "empty-state" }, "暂无记录")));
+    aBody.append(el("tr", null, el("td", { colSpan: 5, className: "empty-state" }, "暂无记录")));
   } else {
     for (const r of data.byAccount) {
       aBody.append(
@@ -900,6 +964,7 @@ function renderUsage() {
           el("td", { dataset: { label: "账号" } }, r.accountName),
           el("td", { dataset: { label: "成功 / 总数" }, className: "tabular" }, `${r.successRequests} / ${r.requests}`),
           el("td", { dataset: { label: "总 Token" }, className: "tabular" }, formatTokens(r.totalTokens)),
+          el("td", { dataset: { label: "缓存命中率" }, className: "tabular" }, formatPercent(r.cacheHitRate)),
           el("td", { dataset: { label: "估算成本" }, className: "tabular" }, `≈${formatCost(r.costUsd)}`),
         ),
       );
@@ -910,7 +975,7 @@ function renderUsage() {
   const sBody = $("usage-sessions-tbody");
   clearNode(sBody);
   if (data.bySession.length === 0) {
-    sBody.append(el("tr", null, el("td", { colSpan: 5, className: "empty-state" }, "暂无会话统计")));
+    sBody.append(el("tr", null, el("td", { colSpan: 6, className: "empty-state" }, "暂无会话统计")));
   } else {
     for (const r of data.bySession) {
       sBody.append(
@@ -924,6 +989,7 @@ function renderUsage() {
             { dataset: { label: "输入 / 缓存 / 输出" }, className: "tabular" },
             `${formatTokens(r.inputTokens)} / ${formatTokens(r.cacheReadTokens)} / ${formatTokens(r.outputTokens)}`,
           ),
+          el("td", { dataset: { label: "缓存命中率" }, className: "tabular" }, formatPercent(r.cacheHitRate)),
           el("td", { dataset: { label: "估算成本" }, className: "tabular" }, `≈${formatCost(r.costUsd)}`),
           el("td", { dataset: { label: "最近活跃" }, className: "hint" }, formatDateTime(r.lastAt)),
         ),
@@ -932,12 +998,13 @@ function renderUsage() {
   }
 
   // Recent requests
+  const recentItems = state.usageRecent?.items ?? data.recent ?? [];
   const rBody = $("usage-recent-tbody");
   clearNode(rBody);
-  if (data.recent.length === 0) {
-    rBody.append(el("tr", null, el("td", { colSpan: 7, className: "empty-state" }, "暂无请求明细")));
+  if (recentItems.length === 0) {
+    rBody.append(el("tr", null, el("td", { colSpan: 8, className: "empty-state" }, "暂无请求明细")));
   } else {
-    for (const r of data.recent) {
+    for (const r of recentItems) {
       const ok = r.status >= 200 && r.status < 300;
       rBody.append(
         el(
@@ -963,19 +1030,51 @@ function renderUsage() {
             { dataset: { label: "Token" }, className: "tabular" },
             `${formatTokens(r.totalTokens)}${r.cacheReadTokens > 0 ? ` (${formatTokens(r.cacheReadTokens)})` : ""}`,
           ),
+          el("td", { dataset: { label: "缓存命中率" }, className: "tabular" }, formatPercent(r.cacheHitRate)),
           el("td", { dataset: { label: "成本" }, className: "tabular" }, `≈${formatCost(r.costUsd)}`),
         ),
       );
     }
   }
+  renderUsageRecentPagination();
 }
 
-async function loadUsage() {
+function renderUsageRecentPagination() {
+  const meta = state.usageRecent;
+  const pageLabel = $("usage-recent-page");
+  const status = $("usage-recent-status");
+  if (meta) {
+    pageLabel.textContent = meta.total > 0 ? `第 ${meta.page} / ${meta.totalPages} 页` : "第 1 / 1 页";
+    status.textContent = `每页 ${meta.pageSize} 条 · 共 ${meta.total} 条 · 每 5 秒自动刷新 · 已更新 ${formatDateTime(Date.now())}`;
+  }
+  $("usage-recent-prev").disabled = !meta?.hasPrev;
+  $("usage-recent-next").disabled = !meta?.hasNext;
+  $("usage-recent-newest").disabled = !meta || meta.page <= 1;
+}
+
+async function loadUsage({ silent = false, background = false } = {}) {
+  if (background && usageLoadInFlight) return;
+  const sequence = ++usageLoadSequence;
+  const range = state.usageRange;
+  const page = state.usageRecentPage;
+  const pageSize = state.usageRecentPageSize;
+  usageLoadInFlight = true;
   try {
-    state.usage = await api(`/api/usage?range=${encodeURIComponent(state.usageRange)}&limit=60`);
+    const [summary, recent] = await Promise.all([
+      api(`/api/usage?range=${encodeURIComponent(range)}&recent=0`),
+      api(
+        `/api/usage/recent?range=${encodeURIComponent(range)}&page=${page}&pageSize=${pageSize}`,
+      ),
+    ]);
+    if (sequence !== usageLoadSequence) return;
+    state.usage = summary;
+    state.usageRecent = recent;
+    state.usageRecentPage = recent.page;
     renderUsage();
   } catch (err) {
-    showBanner(err.message, "error");
+    if (sequence === usageLoadSequence && !silent) showBanner(err.message, "error");
+  } finally {
+    if (sequence === usageLoadSequence) usageLoadInFlight = false;
   }
 }
 
@@ -1351,6 +1450,7 @@ function wireEvents() {
   for (const btn of document.querySelectorAll("#usage-range-group .seg-btn")) {
     btn.addEventListener("click", () => {
       state.usageRange = btn.dataset.range;
+      state.usageRecentPage = 1;
       for (const b of document.querySelectorAll("#usage-range-group .seg-btn")) {
         b.setAttribute("aria-pressed", String(b === btn));
       }
@@ -1358,6 +1458,24 @@ function wireEvents() {
     });
   }
   $("btn-refresh-usage").addEventListener("click", () => void loadUsage());
+  $("usage-recent-prev").addEventListener("click", () => {
+    if (!state.usageRecent?.hasPrev) return;
+    state.usageRecentPage = Math.max(1, state.usageRecent.page - 1);
+    void loadUsage();
+  });
+  $("usage-recent-next").addEventListener("click", () => {
+    if (!state.usageRecent?.hasNext) return;
+    state.usageRecentPage = state.usageRecent.page + 1;
+    void loadUsage();
+  });
+  $("usage-recent-newest").addEventListener("click", () => {
+    state.usageRecentPage = 1;
+    void loadUsage();
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshActiveTab();
+  });
 
   // Gateway tab
   $("btn-copy-curl").addEventListener("click", () => {

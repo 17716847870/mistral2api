@@ -279,4 +279,39 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
     assert.equal(deletedByCap, 2);
     assert.equal(store.getUsageSummary().totals.requests, 3);
   });
+
+  it("returns lightweight usage totals and paginated recent request logs", () => {
+    const { store } = setupPool();
+    const now = Date.now();
+    for (let i = 0; i < 12; i += 1) {
+      store.recordRequest({
+        createdAt: now - i * 1000,
+        model: "deepseek-v4-1-flash-1017",
+        status: 200,
+        latencyMs: 100 + i,
+        inputTokens: 700,
+        cacheReadTokens: 300,
+        totalTokens: 1000,
+      });
+    }
+
+    const totals = store.getUsageTotals();
+    assert.equal(totals.totals.requests, 12);
+    assert.equal(totals.totals.totalTokens, 12_000);
+    assert.equal(totals.totals.cacheHitRate, 0.3);
+
+    const firstPage = store.getRecentRequests({ page: 1, pageSize: 10 });
+    assert.equal(firstPage.total, 12);
+    assert.equal(firstPage.items.length, 10);
+    assert.equal(firstPage.totalPages, 2);
+    assert.equal(firstPage.hasPrev, false);
+    assert.equal(firstPage.hasNext, true);
+    assert.equal(firstPage.items[0].cacheHitRate, 0.3);
+
+    const secondPage = store.getRecentRequests({ page: 2, pageSize: 10 });
+    assert.equal(secondPage.items.length, 2);
+    assert.equal(secondPage.page, 2);
+    assert.equal(secondPage.hasPrev, true);
+    assert.equal(secondPage.hasNext, false);
+  });
 });

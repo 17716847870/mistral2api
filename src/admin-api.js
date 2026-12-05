@@ -124,8 +124,8 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
     // --- Overview -----------------------------------------------------------
     if (pathname === "/api/overview" && method === "GET") {
       const poolSummary = pool.getPoolSummary();
-      const usage24h = store.getUsageSummary({ sinceMs: rangeToSinceMs("24h"), limitRecent: 0, limitSessions: 0 });
-      const usage7d = store.getUsageSummary({ sinceMs: rangeToSinceMs("7d"), limitRecent: 0, limitSessions: 0 });
+      const usage24h = store.getUsageTotals({ sinceMs: rangeToSinceMs("24h") });
+      const usage7d = store.getUsageTotals({ sinceMs: rangeToSinceMs("7d") });
       const proxyKeys = store.listProxyKeys();
       sendJson(res, 200, {
         version: APP_VERSION,
@@ -447,9 +447,25 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
     }
 
     // --- Usage & Cost Analytics ---------------------------------------------
+    if (pathname === "/api/usage/recent" && method === "GET") {
+      const range = url.searchParams.get("range") || "7d";
+      const page = Math.max(1, Number(url.searchParams.get("page")) || 1);
+      const pageSize = Math.min(100, Math.max(10, Number(url.searchParams.get("pageSize")) || 20));
+      const recent = store.getRecentRequests({
+        sinceMs: rangeToSinceMs(range),
+        page,
+        pageSize,
+      });
+      sendJson(res, 200, { ok: true, range, ...recent });
+      return;
+    }
+
     if (pathname === "/api/usage" && method === "GET") {
       const range = url.searchParams.get("range") || "7d";
-      const limitRecent = Math.min(200, Math.max(10, Number(url.searchParams.get("limit")) || 50));
+      const includeRecent = url.searchParams.get("recent") !== "0";
+      const limitRecent = includeRecent
+        ? Math.min(200, Math.max(10, Number(url.searchParams.get("limit")) || 50))
+        : 0;
       const summary = store.getUsageSummary({
         sinceMs: rangeToSinceMs(range),
         limitRecent,
