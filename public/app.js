@@ -1002,7 +1002,7 @@ function renderUsage() {
   const rBody = $("usage-recent-tbody");
   clearNode(rBody);
   if (recentItems.length === 0) {
-    rBody.append(el("tr", null, el("td", { colSpan: 8, className: "empty-state" }, "暂无请求明细")));
+    rBody.append(el("tr", null, el("td", { colSpan: 9, className: "empty-state" }, "暂无请求明细")));
   } else {
     for (const r of recentItems) {
       const ok = r.status >= 200 && r.status < 300;
@@ -1025,6 +1025,11 @@ function renderUsage() {
             r.error ? el("div", { className: "field-error" }, r.error.slice(0, 120)) : null,
           ),
           el("td", { dataset: { label: "耗时" }, className: "tabular" }, `${r.latencyMs}ms`),
+          el(
+            "td",
+            { dataset: { label: "首字" }, className: "tabular" },
+            r.firstTokenMs > 0 ? `${r.firstTokenMs}ms` : "—",
+          ),
           el(
             "td",
             { dataset: { label: "Token" }, className: "tabular" },

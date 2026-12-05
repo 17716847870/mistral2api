@@ -289,6 +289,7 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
         model: "deepseek-v4-1-flash-1017",
         status: 200,
         latencyMs: 100 + i,
+        firstTokenMs: 50 + i,
         inputTokens: 700,
         cacheReadTokens: 300,
         totalTokens: 1000,
@@ -307,6 +308,7 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
     assert.equal(firstPage.hasPrev, false);
     assert.equal(firstPage.hasNext, true);
     assert.equal(firstPage.items[0].cacheHitRate, 0.3);
+    assert.equal(firstPage.items[0].firstTokenMs, 50);
 
     const secondPage = store.getRecentRequests({ page: 2, pageSize: 10 });
     assert.equal(secondPage.items.length, 2);

@@ -368,6 +368,10 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
     assert.equal(recentPage.page, 1);
     assert.equal(recentPage.totalPages, 1);
     assert.deepEqual(recentPage.items.map((item) => item.cacheHitRate).sort((a, b) => a - b), [0.5, 0.6]);
+    const nonStreamLog = recentPage.items.find((item) => !item.stream);
+    const streamLog = recentPage.items.find((item) => item.stream);
+    assert.equal(nonStreamLog.firstTokenMs, 0);
+    assert.ok(streamLog.firstTokenMs > 0);
 
     const sessCost = await fetch(`${appBase}/api/session-cost?sessionId=sess-e2e-42`, { headers: { cookie } }).then((r) => r.json());
     assert.equal(sessCost.requests, 2);

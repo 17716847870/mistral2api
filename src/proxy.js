@@ -442,6 +442,7 @@ export async function handleOpenAiChatCompletions(req, res, { store, pool, auth,
 
         const reader = upstream.body?.getReader();
         let firstChunkOut = "";
+        let firstTokenMs = 0;
         let streamDone = !reader;
         let preCommitErr = null;
 
@@ -455,6 +456,7 @@ export async function handleOpenAiChatCompletions(req, res, { store, pool, auth,
               }
               const out = transformer.push(value);
               if (out.length > 0) {
+                firstTokenMs = Math.max(1, Date.now() - startedAt);
                 firstChunkOut = out;
                 break;
               }
@@ -526,6 +528,7 @@ export async function handleOpenAiChatCompletions(req, res, { store, pool, auth,
               if (done) break;
               const out = transformer.push(value);
               if (out.length > 0 && !res.writableEnded) {
+                if (firstTokenMs === 0) firstTokenMs = Math.max(1, Date.now() - startedAt);
                 res.write(out);
               }
             }
@@ -557,6 +560,7 @@ export async function handleOpenAiChatCompletions(req, res, { store, pool, auth,
           stream: true,
           status: streamError ? 502 : clientAbort.signal.aborted ? 499 : 200,
           latencyMs: Date.now() - startedAt,
+          firstTokenMs,
           inputTokens: priced.inputTokens,
           cacheReadTokens: priced.cacheReadTokens,
           outputTokens: priced.outputTokens,

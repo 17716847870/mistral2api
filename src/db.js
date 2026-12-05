@@ -90,6 +90,7 @@ function normalizeRequestLog(r) {
     stream: r.stream === 1,
     status: Number(r.status),
     latencyMs: Number(r.latency_ms),
+    firstTokenMs: Number(r.first_token_ms ?? 0),
     inputTokens,
     cacheReadTokens,
     outputTokens: Number(r.output_tokens),
@@ -213,6 +214,7 @@ export class GatewayStore {
         stream INTEGER NOT NULL DEFAULT 0,
         status INTEGER NOT NULL,
         latency_ms INTEGER NOT NULL DEFAULT 0,
+        first_token_ms INTEGER NOT NULL DEFAULT 0,
         input_tokens INTEGER NOT NULL DEFAULT 0,
         cache_read_tokens INTEGER NOT NULL DEFAULT 0,
         output_tokens INTEGER NOT NULL DEFAULT 0,
@@ -232,6 +234,12 @@ export class GatewayStore {
     const proxyKeyCols = this.db.prepare("PRAGMA table_info(proxy_keys)").all();
     if (!proxyKeyCols.some((c) => c.name === "key_enc")) {
       this.db.exec("ALTER TABLE proxy_keys ADD COLUMN key_enc TEXT NOT NULL DEFAULT ''");
+    }
+
+    // Additive migration for existing DBs created before first-token latency tracking
+    const requestLogCols = this.db.prepare("PRAGMA table_info(request_logs)").all();
+    if (!requestLogCols.some((c) => c.name === "first_token_ms")) {
+      this.db.exec("ALTER TABLE request_logs ADD COLUMN first_token_ms INTEGER NOT NULL DEFAULT 0");
     }
   }
 
@@ -646,10 +654,10 @@ export class GatewayStore {
       .prepare(
         `INSERT INTO request_logs (
           created_at, session_id, account_id, account_name, proxy_key_id,
-          model, stream, status, latency_ms,
+          model, stream, status, latency_ms, first_token_ms,
           input_tokens, cache_read_tokens, output_tokens, total_tokens,
           cost_usd, unpriced_tokens, error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         now,
@@ -661,6 +669,7 @@ export class GatewayStore {
         entry.stream ? 1 : 0,
         Number(entry.status) || 0,
         Math.max(0, Math.round(Number(entry.latencyMs) || 0)),
+        Math.max(0, Math.round(Number(entry.firstTokenMs) || 0)),
         Math.max(0, Math.round(Number(entry.inputTokens) || 0)),
         Math.max(0, Math.round(Number(entry.cacheReadTokens) || 0)),
         Math.max(0, Math.round(Number(entry.outputTokens) || 0)),
