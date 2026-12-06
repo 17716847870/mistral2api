@@ -2,10 +2,11 @@ import { readFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { handleAdminApi, sendJson } from "./admin-api.js";
+import { AdminResponseCache, handleAdminApi, sendJson } from "./admin-api.js";
 import { AuthManager } from "./auth.js";
 import { APP_NAME, APP_VERSION } from "./config.js";
 import { GatewayStore } from "./db.js";
+import { closeHttpClient } from "./http-client.js";
 import { PkceManager } from "./pkce.js";
 import { AccountPool } from "./pool.js";
 import { handleOpenAiChatCompletions, handleOpenAiModels } from "./proxy.js";
@@ -87,14 +88,73 @@ function setCorsHeaders(res) {
   res.setHeader("access-control-expose-headers", "X-Mistral-Vibe-Account, X-Mistral-Vibe-Account-Id, X-Mistral-Vibe-Bucket, X-Mistral-Vibe-Failovers, X-Mistral-Vibe-Session, X-Mistral-Vibe-Offloaded-Images");
 }
 
-export function createGatewayApp(config, options = {}) {
-  const startedAt = Date.now();
-  const store = new GatewayStore(config);
-  const auth = new AuthManager(config, store);
-  const pool = new AccountPool(config, store);
-  const pkce = new PkceManager(store, pool, {
-    consoleBase: options.pkceConsoleBase,
+function proxyAdminRequest(req, res, target) {
+  return new Promise((resolve) => {
+    const headers = { ...req.headers, "x-mvg-internal": target.secret };
+    delete headers["proxy-connection"];
+    const upstreamReq = http.request(
+      {
+        hostname: target.hostname || "127.0.0.1",
+        port: target.port,
+        path: req.url,
+        method: req.method,
+        headers,
+      },
+      (upstreamRes) => {
+        if (!res.headersSent) {
+          res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
+        }
+        upstreamRes.pipe(res);
+        upstreamRes.on("end", resolve);
+        upstreamRes.on("error", () => {
+          if (!res.writableEnded) res.end();
+          resolve();
+        });
+      },
+    );
+
+    upstreamReq.on("error", (err) => {
+      sendJson(res, 502, { error: `Admin coordinator unavailable: ${err.message}` });
+      resolve();
+    });
+
+    req.on("aborted", () => {
+      upstreamReq.destroy();
+      resolve();
+    });
+
+    req.pipe(upstreamReq);
   });
+}
+
+export function createGatewayApp(config, options = {}) {
+  const startedAt = Number(options.startedAt) || Date.now();
+  const store = options.store ?? new GatewayStore(config);
+  const auth = options.auth ?? new AuthManager(config, store);
+  const pool = options.pool ?? new AccountPool(config, store);
+  const pkce =
+    options.pkce ??
+    (options.adminProxyTarget
+      ? null
+      : new PkceManager(store, pool, {
+          consoleBase: options.pkceConsoleBase,
+        }));
+  const adminCache = options.adminCache ?? new AdminResponseCache();
+  const adminProxyTarget = options.adminProxyTarget ?? null;
+  const adminOnly = options.adminOnly === true;
+  const internalSecret = typeof options.internalSecret === "string" ? options.internalSecret : "";
+  const manageStoreLifecycle = options.manageStoreLifecycle !== false && !options.store;
+
+  // In-memory cache for static Web UI assets (avoids readFileSync per request)
+  const staticAssetCache = new Map();
+  const loadStaticAsset = (pathname, asset) => {
+    let cached = staticAssetCache.get(pathname);
+    if (!cached) {
+      cached = readFileSync(asset.file);
+      staticAssetCache.set(pathname, cached);
+    }
+    return cached;
+  };
 
   const server = http.createServer(async (req, res) => {
     res.setHeader("x-content-type-options", "nosniff");
@@ -105,6 +165,31 @@ export function createGatewayApp(config, options = {}) {
     const pathname = url.pathname;
 
     try {
+      // --- Internal Primary-only Admin Server Guard -------------------------
+      if (adminOnly) {
+        if (internalSecret && req.headers["x-mvg-internal"] !== internalSecret) {
+          sendJson(res, 403, { error: "Forbidden" });
+          return;
+        }
+        if (!pathname.startsWith("/api/")) {
+          sendJson(res, 404, { error: "Not found" });
+          return;
+        }
+        const needsBody = method === "POST" || method === "PATCH" || method === "PUT";
+        const body = needsBody ? await readJsonBody(req, 1024 * 1024) : undefined;
+        await handleAdminApi(req, res, url, {
+          config,
+          store,
+          auth,
+          pool,
+          pkce,
+          body,
+          startedAt,
+          adminCache,
+        });
+        return;
+      }
+
       // --- Health endpoint (Docker / K8s / LB) ------------------------------
       if (pathname === "/health" && (method === "GET" || method === "HEAD")) {
         const summary = pool.getPoolSummary();
@@ -152,6 +237,10 @@ export function createGatewayApp(config, options = {}) {
 
       // --- Admin Dashboard API (/api/*) -------------------------------------
       if (pathname.startsWith("/api/")) {
+        if (adminProxyTarget) {
+          await proxyAdminRequest(req, res, adminProxyTarget);
+          return;
+        }
         const needsBody = method === "POST" || method === "PATCH" || method === "PUT";
         const body = needsBody ? await readJsonBody(req, 1024 * 1024) : undefined;
         await handleAdminApi(req, res, url, {
@@ -162,6 +251,7 @@ export function createGatewayApp(config, options = {}) {
           pkce,
           body,
           startedAt,
+          adminCache,
         });
         return;
       }
@@ -169,7 +259,7 @@ export function createGatewayApp(config, options = {}) {
       // --- Static Web Dashboard UI ------------------------------------------
       const asset = STATIC_ASSETS.get(pathname);
       if (asset && (method === "GET" || method === "HEAD")) {
-        const content = readFileSync(asset.file);
+        const content = loadStaticAsset(pathname, asset);
         const headers = {
           "content-type": asset.type,
           "cache-control": "no-store",
@@ -197,10 +287,11 @@ export function createGatewayApp(config, options = {}) {
     }
   });
 
-  // Allow long-running streaming responses
+  // Allow long-running streaming responses & unlimited keep-alive reuse
   server.requestTimeout = 0;
   server.headersTimeout = 60_000;
   server.keepAliveTimeout = 65_000;
+  server.maxRequestsPerSocket = 0;
 
   return {
     server,
@@ -209,26 +300,32 @@ export function createGatewayApp(config, options = {}) {
     pool,
     pkce,
     config,
-    async start() {
+    adminCache,
+    async start(listenHost = config.host, listenPort = config.port) {
       await new Promise((resolve, reject) => {
         server.once("error", reject);
-        server.listen(config.port, config.host, () => {
+        server.listen({ port: listenPort, host: listenHost, backlog: 4096 }, () => {
           server.off("error", reject);
           resolve();
         });
       });
-      if (options.enableBackgroundRefresh !== false) {
+      if (!adminOnly && !adminProxyTarget && options.enableBackgroundRefresh !== false) {
         pool.startBackgroundRefresh();
       }
       const addr = server.address();
-      return typeof addr === "object" && addr ? addr : { address: config.host, port: config.port };
+      return typeof addr === "object" && addr ? addr : { address: listenHost, port: listenPort };
     },
     async stop() {
-      pool.stopBackgroundRefresh();
+      if (!adminOnly && !adminProxyTarget) {
+        pool.stopBackgroundRefresh();
+      }
       await new Promise((resolve) => {
         server.close(() => resolve());
       });
-      store.close();
+      await closeHttpClient();
+      if (manageStoreLifecycle) {
+        store.close();
+      }
     },
   };
 }

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { createParser } from "eventsource-parser";
 import { mapReasoningEffort } from "./catalogue.js";
 
 /** Fields Mistral's strict message schema rejects outright (422 extra_forbidden). */
@@ -131,6 +132,62 @@ function normalizeImagePart(part) {
     }
   }
   return null;
+}
+
+const TEXT_BLOCK_TYPES = new Set([
+  "text",
+  "input_text",
+  "output_text",
+  "summary_text",
+]);
+
+/**
+ * Convert a structured content block to text without dropping history.
+ *
+ * Some OpenAI-compatible clients wrap tool output in `input_text`,
+ * `output_text`, or nested `tool_result` blocks. Mistral only accepts tool
+ * content as a string, so preserve every textual/JSON payload deterministically
+ * instead of silently turning unknown block types into an empty result.
+ */
+function extractStructuredText(content, depth = 0) {
+  if (depth > 12) return "";
+  if (typeof content === "string") return content;
+  if (typeof content === "number" || typeof content === "boolean") return String(content);
+  if (content === null || content === undefined) return "";
+
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => extractStructuredText(part, depth + 1))
+      .filter((part) => part.length > 0)
+      .join("\n");
+  }
+
+  if (typeof content !== "object") return "";
+  if (normalizeImagePart(content)) return "";
+
+  const type = typeof content.type === "string" ? content.type : "";
+  if (TEXT_BLOCK_TYPES.has(type) && typeof content.text === "string") return content.text;
+  if (typeof content.text === "string") return content.text;
+  if (typeof content.content === "string") return content.content;
+  if (content.content !== undefined) {
+    const nested = extractStructuredText(content.content, depth + 1);
+    if (nested.length > 0) return nested;
+  }
+  if (typeof content.output === "string") return content.output;
+  if (content.output !== undefined) {
+    const nested = extractStructuredText(content.output, depth + 1);
+    if (nested.length > 0) return nested;
+  }
+  if (content.json !== undefined) {
+    const nested = extractStructuredText(content.json, depth + 1);
+    if (nested.length > 0) return nested;
+  }
+
+  try {
+    return JSON.stringify(content);
+  } catch {
+    return "";
+  }
 }
 
 function isImageBlock(part) {
@@ -275,7 +332,8 @@ export function toMistralMessages(messages, { replayReasoning = true } = {}) {
         continue;
       }
       if (!Array.isArray(msg.content)) {
-        out.push({ role: "user", content: "" });
+        const text = extractStructuredText(msg.content);
+        out.push({ role: "user", content: text });
         continue;
       }
       const parts = [];
@@ -290,7 +348,12 @@ export function toMistralMessages(messages, { replayReasoning = true } = {}) {
           continue;
         }
         const img = normalizeImagePart(block);
-        if (img) parts.push(img);
+        if (img) {
+          parts.push(img);
+          continue;
+        }
+        const text = extractStructuredText(block);
+        if (text.length > 0) parts.push({ type: "text", text });
       }
       const content = parts.every((p) => p.type === "text")
         ? parts.map((p) => p.text).join("")
@@ -361,23 +424,13 @@ export function toMistralMessages(messages, { replayReasoning = true } = {}) {
 
     if (role === "tool") {
       const toolId = normalizeId(msg.tool_call_id);
-      let text = "";
-      if (typeof msg.content === "string") {
-        text = msg.content;
-      } else if (Array.isArray(msg.content)) {
+      if (Array.isArray(msg.content)) {
         for (const block of msg.content) {
-          if (typeof block === "string") {
-            text += block;
-          } else if (block && typeof block === "object") {
-            if (block.type === "text" && typeof block.text === "string") {
-              text += block.text;
-            } else {
-              const img = normalizeImagePart(block);
-              if (img) pendingToolImages.push(img);
-            }
-          }
+          const img = normalizeImagePart(block);
+          if (img) pendingToolImages.push(img);
         }
       }
+      const text = extractStructuredText(msg.content);
       out.push({
         role: "tool",
         tool_call_id: toolId,
@@ -392,15 +445,9 @@ export function toMistralMessages(messages, { replayReasoning = true } = {}) {
 }
 
 /**
- * Belt-and-suspenders removal of fields Mistral's API rejects with 422.
+ * In-place removal of fields Mistral's API rejects with 422.
  */
-export function stripWireFields(json) {
-  let body;
-  try {
-    body = JSON.parse(json);
-  } catch {
-    return json;
-  }
+export function stripWireFieldsInPlace(body) {
   if (Array.isArray(body?.messages)) {
     for (const msg of body.messages) {
       if (!msg || typeof msg !== "object") continue;
@@ -414,6 +461,20 @@ export function stripWireFields(json) {
       }
     }
   }
+  return body;
+}
+
+/**
+ * Belt-and-suspenders removal of fields Mistral's API rejects with 422.
+ */
+export function stripWireFields(json) {
+  let body;
+  try {
+    body = JSON.parse(json);
+  } catch {
+    return json;
+  }
+  stripWireFieldsInPlace(body);
   return JSON.stringify(body);
 }
 
@@ -524,7 +585,8 @@ export function prepareMistralPayload(openaiBody, { modelEntry, settings, bucket
     }
   }
 
-  const payloadJson = stripWireFields(JSON.stringify(body));
+  stripWireFieldsInPlace(body);
+  const payloadJson = JSON.stringify(body);
   return { payloadJson, body, offloadedImages: offloadedCount };
 }
 
@@ -608,6 +670,22 @@ export function transformNonStreamingResponse(mistralJson, { reasoningOutputMode
   return { response: { ...mistralJson, choices }, usage };
 }
 
+function hasArrayContent(payload) {
+  let idx = payload.indexOf('"content"');
+  while (idx !== -1) {
+    let i = idx + 9;
+    const len = payload.length;
+    while (i < len && payload.charCodeAt(i) <= 32) i += 1;
+    if (i < len && payload.charCodeAt(i) === 58) {
+      i += 1;
+      while (i < len && payload.charCodeAt(i) <= 32) i += 1;
+      if (i < len && payload.charCodeAt(i) === 91) return true;
+    }
+    idx = payload.indexOf('"content"', idx + 9);
+  }
+  return false;
+}
+
 /**
  * Stateful SSE transformer: parses Mistral SSE chunks, normalizes thinking blocks
  * and tool-call indices, emits OpenAI-compatible SSE lines, and records final usage.
@@ -616,37 +694,37 @@ export class MistralSseTransformer {
   constructor({ reasoningOutputMode = "reasoning_content" } = {}) {
     this.mode = reasoningOutputMode;
     this.decoder = new TextDecoder();
-    this.pending = "";
     this.usage = null;
     this.inThinkTag = false;
     this.sentDone = false;
     this.toolIndexMap = new Map();
     this.nextToolIndex = 0;
+    this._outBuffer = "";
+    this.parser = createParser({
+      onEvent: (event) => {
+        const transformed = this.#processPayload(event.data);
+        if (transformed) this._outBuffer += transformed;
+      },
+    });
   }
 
   push(uint8Chunk) {
-    this.pending += this.decoder.decode(uint8Chunk, { stream: true });
-    const out = [];
-    let boundary = this.pending.search(/\r?\n\r?\n/);
-    while (boundary >= 0) {
-      const rawEvent = this.pending.slice(0, boundary);
-      const sep = this.pending.slice(boundary).match(/^\r?\n\r?\n/);
-      this.pending = this.pending.slice(boundary + (sep ? sep[0].length : 2));
-      const transformed = this.#processRawEvent(rawEvent);
-      if (transformed) out.push(transformed);
-      boundary = this.pending.search(/\r?\n\r?\n/);
-    }
-    return out.join("");
+    const decoded = this.decoder.decode(uint8Chunk, { stream: true });
+    if (decoded.length === 0) return "";
+    this._outBuffer = "";
+    this.parser.feed(decoded);
+    const out = this._outBuffer;
+    this._outBuffer = "";
+    return out;
   }
 
   flush() {
-    let out = "";
-    const tail = (this.pending + this.decoder.decode()).trim();
-    this.pending = "";
-    if (tail.length > 0) {
-      const transformed = this.#processRawEvent(tail);
-      if (transformed) out += transformed;
-    }
+    this._outBuffer = "";
+    const tail = this.decoder.decode();
+    // Feed trailing bytes + event terminator so any final event without trailing blank line flushes cleanly
+    this.parser.feed(`${tail}\n\n`);
+    let out = this._outBuffer;
+    this._outBuffer = "";
     if (!this.sentDone) {
       this.sentDone = true;
       out += "data: [DONE]\n\n";
@@ -654,18 +732,25 @@ export class MistralSseTransformer {
     return out;
   }
 
-  #processRawEvent(rawEvent) {
-    const dataLines = [];
-    for (const line of rawEvent.split(/\r?\n/)) {
-      if (!line.startsWith("data:")) continue;
-      dataLines.push(line.slice(5).trimStart());
-    }
-    if (dataLines.length === 0) return "";
-    const payload = dataLines.join("\n").trim();
+  #processPayload(rawPayload) {
+    const payload = typeof rawPayload === "string" ? rawPayload.trim() : "";
     if (payload.length === 0) return "";
     if (payload === "[DONE]") {
       this.sentDone = true;
       return "data: [DONE]\n\n";
+    }
+
+    // Zero-parse fast path for plain-text SSE chunks (95%+ of streaming tokens)
+    const hasUsage = payload.indexOf('"usage"') !== -1;
+    if (this.mode === "mistral_native") {
+      if (!hasUsage) return `data: ${payload}\n\n`;
+    } else if (
+      !hasUsage &&
+      payload.indexOf('"tool_calls"') === -1 &&
+      (this.mode === "reasoning_content" || !this.inThinkTag) &&
+      !hasArrayContent(payload)
+    ) {
+      return `data: ${payload}\n\n`;
     }
 
     let event;

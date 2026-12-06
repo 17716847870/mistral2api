@@ -1,7 +1,18 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { DEFAULT_GATEWAY_SETTINGS, normalizeGatewaySettings } from "../src/config.js";
+import { DEFAULT_GATEWAY_SETTINGS, normalizeGatewaySettings, parseWorkers } from "../src/config.js";
 import { resolveAttemptTimeoutMs } from "../src/proxy.js";
+
+describe("cluster worker count parsing", () => {
+  it("resolves auto, single, and explicit worker counts safely", () => {
+    assert.equal(parseWorkers("auto", 40), 16);
+    assert.equal(parseWorkers("auto", 4), 4);
+    assert.equal(parseWorkers("1", 40), 1);
+    assert.equal(parseWorkers("single", 40), 1);
+    assert.equal(parseWorkers("12", 40), 12);
+    assert.equal(parseWorkers("128", 40), 64);
+  });
+});
 
 describe("gateway concurrency settings", () => {
   it("uses an 8-request default soft cap per account", () => {

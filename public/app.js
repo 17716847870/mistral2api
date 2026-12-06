@@ -22,7 +22,7 @@ const state = {
   accountTestGeneration: 0,
 };
 
-const AUTO_REFRESH_MS = Object.freeze({ accounts: 10_000, usage: 5_000, countdown: 1_000 });
+const AUTO_REFRESH_MS = Object.freeze({ accounts: 15_000, usage: 15_000, countdown: 1_000 });
 const autoRefreshTimers = { accounts: null, usage: null, countdown: null };
 let accountLoadPromise = null;
 let usageLoadInFlight = false;
@@ -1261,23 +1261,24 @@ function renderUsageRecentPagination() {
   const status = $("usage-recent-status");
   if (meta) {
     pageLabel.textContent = meta.total > 0 ? `第 ${meta.page} / ${meta.totalPages} 页` : "第 1 / 1 页";
-    status.textContent = `每页 ${meta.pageSize} 条 · 共 ${meta.total} 条 · 每 5 秒自动刷新 · 已更新 ${formatDateTime(Date.now())}`;
+    status.textContent = `每页 ${meta.pageSize} 条 · 共 ${meta.total} 条 · 每 15 秒自动刷新 · 已更新 ${formatDateTime(Date.now())}`;
   }
   $("usage-recent-prev").disabled = !meta?.hasPrev;
   $("usage-recent-next").disabled = !meta?.hasNext;
   $("usage-recent-newest").disabled = !meta || meta.page <= 1;
 }
 
-async function loadUsage({ silent = false, background = false } = {}) {
+async function loadUsage({ silent = false, background = false, forceRefresh = false } = {}) {
   if (background && usageLoadInFlight) return;
   const sequence = ++usageLoadSequence;
   const range = state.usageRange;
   const page = state.usageRecentPage;
   const pageSize = state.usageRecentPageSize;
+  const refreshQuery = forceRefresh ? "&refresh=1" : "";
   usageLoadInFlight = true;
   try {
     const [summary, recent] = await Promise.all([
-      api(`/api/usage?range=${encodeURIComponent(range)}&recent=0`),
+      api(`/api/usage?range=${encodeURIComponent(range)}&recent=0${refreshQuery}`),
       api(
         `/api/usage/recent?range=${encodeURIComponent(range)}&page=${page}&pageSize=${pageSize}`,
       ),
@@ -1777,7 +1778,7 @@ function wireEvents() {
       void loadUsage();
     });
   }
-  $("btn-refresh-usage").addEventListener("click", () => void loadUsage());
+  $("btn-refresh-usage").addEventListener("click", () => void loadUsage({ forceRefresh: true }));
   $("usage-recent-prev").addEventListener("click", () => {
     if (!state.usageRecent?.hasPrev) return;
     state.usageRecentPage = Math.max(1, state.usageRecent.page - 1);

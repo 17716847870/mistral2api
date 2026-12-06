@@ -267,5 +267,19 @@ describe("Mistral wire translation & cache safety", () => {
     assert.ok(flushed.includes('"content":"ok"'));
     assert.ok(flushed.includes("data: [DONE]"));
     assert.deepEqual(sse.usage, { inputTokens: 20, cacheReadTokens: 30, outputTokens: 10, totalTokens: 60 });
+
+    // Plain-text fast-path chunks with CRLF, split across TCP packets, and final usage capture
+    const fastSse = new MistralSseTransformer({ reasoningOutputMode: "reasoning_content" });
+    const partA = fastSse.push(
+      enc.encode('data: {"id":"f1","choices":[{"index":0,"delta":{"content":"Hel'),
+    );
+    assert.equal(partA, "");
+    const partB = fastSse.push(
+      enc.encode('lo "}}]}\r\n\r\ndata: {"id":"f1","choices":[{"index":0,"delta":{"content":"world"}}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}\n\ndata: [DONE]\n\n'),
+    );
+    assert.ok(partB.includes('"content":"Hello "'));
+    assert.ok(partB.includes('"content":"world"'));
+    assert.ok(partB.includes("data: [DONE]"));
+    assert.deepEqual(fastSse.usage, { inputTokens: 100, cacheReadTokens: 0, outputTokens: 20, totalTokens: 120 });
   });
 });

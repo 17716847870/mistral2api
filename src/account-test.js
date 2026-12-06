@@ -1,4 +1,5 @@
 import { ATTRIBUTION_UA, DEFAULT_BASE_URL, DEFAULT_GATEWAY_SETTINGS } from "./config.js";
+import { upstreamFetch } from "./http-client.js";
 import {
   extractContentParts,
   MistralSseTransformer,
@@ -171,7 +172,7 @@ export async function runAccountStreamTest({ account, modelId, modelEntry, setti
   try {
     let upstream;
     try {
-      upstream = await fetch(`${baseURL}/chat/completions`, {
+      upstream = await upstreamFetch(`${baseURL}/chat/completions`, {
         method: "POST",
         headers: {
           "user-agent": ATTRIBUTION_UA,
