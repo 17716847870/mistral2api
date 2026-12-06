@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 export const APP_NAME = "mistral-vibe-gateway";
@@ -88,6 +89,36 @@ function parseList(value) {
     .filter(Boolean);
 }
 
+export function parseWorkers(value, cpuCount = os.availableParallelism()) {
+  const safeCpu = Number.isInteger(cpuCount) && cpuCount > 0 ? cpuCount : 1;
+  if (value === undefined || value === null || value === "") {
+    return Math.min(Math.max(1, safeCpu), 16);
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value <= 1) return 1;
+    return Math.min(64, Math.floor(value));
+  }
+  const norm = String(value).trim().toLowerCase();
+  if (norm === "" || norm === "auto") {
+    return Math.min(Math.max(1, safeCpu), 16);
+  }
+  if (norm === "single" || norm === "false" || norm === "off" || norm === "0" || norm === "1") {
+    return 1;
+  }
+  const num = Number(norm);
+  if (Number.isInteger(num) && num >= 1) {
+    return Math.min(64, num);
+  }
+  return Math.min(Math.max(1, safeCpu), 16);
+}
+
+function parseNonNegInt(value, fallback, max) {
+  if (value === undefined || value === null || value === "") return fallback;
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) return fallback;
+  return Math.min(max, Math.floor(num));
+}
+
 /**
  * Load runtime configuration from environment variables plus optional overrides.
  */
@@ -111,6 +142,11 @@ export function loadConfig(overrides = {}, env = process.env) {
   const maxBodyBytes = Number.isFinite(Number(overrides.maxBodyBytes ?? env.MAX_BODY_BYTES))
     ? Math.max(1024 * 64, Number(overrides.maxBodyBytes ?? env.MAX_BODY_BYTES))
     : 32 * 1024 * 1024; // 32 MB to support multi-image chat payloads
+  const workers = parseWorkers(overrides.workers ?? env.WORKERS);
+  const logMaxRows = parseNonNegInt(overrides.logMaxRows ?? env.LOG_MAX_ROWS, 200_000, 2_000_000);
+  const logFlushIntervalMs = parseNonNegInt(overrides.logFlushIntervalMs ?? env.LOG_FLUSH_INTERVAL_MS, 1_000, 10_000);
+  const logErrorsOnly = parseBool(overrides.logErrorsOnly ?? env.LOG_ERRORS_ONLY, false);
+  const usageCacheTtlMs = parseNonNegInt(overrides.usageCacheTtlMs ?? env.USAGE_CACHE_TTL_MS, 15_000, 300_000);
 
   return {
     host,
@@ -127,6 +163,11 @@ export function loadConfig(overrides = {}, env = process.env) {
     modelsDevUrl,
     trustProxy,
     maxBodyBytes,
+    workers,
+    logMaxRows,
+    logFlushIntervalMs,
+    logErrorsOnly,
+    usageCacheTtlMs,
   };
 }
 

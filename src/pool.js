@@ -1,10 +1,15 @@
+import { LRUCache } from "lru-cache";
 import { discoverModelsFromAccount, RETIRED_MODEL_IDS } from "./catalogue.js";
 import { ATTRIBUTION_UA, DEFAULT_BASE_URL } from "./config.js";
+import { upstreamFetch } from "./http-client.js";
 
 const BILLING_SUBSCRIPTION_PATH = "billing/subscription";
 const BILLING_BUDGET_PATH = "billing/budget";
 const SESSION_AFFINITY_TTL_MS = 2 * 60 * 60 * 1000;
-const SESSION_AFFINITY_MAX = 2000;
+const SESSION_AFFINITY_MAX = 10_000;
+const PRUNE_INTERVAL_MS = 2 * 60 * 1000;
+const PRUNE_DRAIN_DELAY_MS = 250;
+const LIMIT_REPORT_THROTTLE_MS = 2_000;
 
 function headerValue(headers, name) {
   if (!headers) return undefined;
@@ -88,7 +93,7 @@ export function describeFetchError(err) {
 }
 
 async function fetchJson(url, headers = {}, timeoutMs = 15000) {
-  const response = await fetch(url, {
+  const response = await upstreamFetch(url, {
     method: "GET",
     redirect: "error",
     signal: AbortSignal.timeout(timeoutMs),
@@ -118,18 +123,25 @@ function modelAliases(modelId) {
 }
 
 export class AccountPool {
-  constructor(config, store) {
+  constructor(config, store, options = {}) {
     this.config = config;
     this.store = store;
+    this.clusterBridge = options.clusterBridge ?? null;
     this.limitsByAccount = new Map();
     this.bucketCooldowns = new Map();
     this.transientStreak = new Map();
     this.inFlightByAccount = new Map();
-    this.sessionAffinity = new Map();
-    this.rrCursor = 0;
+    this.peerInFlightByAccount = new Map();
+    this.lastLimitReportAt = new Map();
+    this.sessionAffinity = new LRUCache({
+      max: SESSION_AFFINITY_MAX,
+      ttl: SESSION_AFFINITY_TTL_MS,
+    });
+    this.rrCursor = Number.isInteger(options.initialRrCursor) && options.initialRrCursor >= 0 ? options.initialRrCursor : 0;
     this.refreshTimer = null;
     this.pruneTimer = null;
     this.initialPruneTimer = null;
+    this.pruneDrainTimer = null;
   }
 
   startBackgroundRefresh() {
@@ -149,8 +161,24 @@ export class AccountPool {
     const runPrune = () => {
       try {
         const s = this.store.getSettings();
-        if (s.logRetentionDays > 0 && typeof this.store.pruneRequestLogs === "function") {
-          this.store.pruneRequestLogs({ retentionDays: s.logRetentionDays });
+        const maxRows = this.config.logMaxRows ?? 200_000;
+        if (s.logRetentionDays <= 0 && maxRows <= 0) return;
+        if (typeof this.store.pruneRequestLogsBatch === "function") {
+          const { hasMore } = this.store.pruneRequestLogsBatch({
+            retentionDays: s.logRetentionDays,
+            maxRows,
+            batchSize: 5_000,
+            maxBatches: 1,
+          });
+          if (hasMore && !this.pruneDrainTimer) {
+            this.pruneDrainTimer = setTimeout(() => {
+              this.pruneDrainTimer = null;
+              runPrune();
+            }, PRUNE_DRAIN_DELAY_MS);
+            if (typeof this.pruneDrainTimer.unref === "function") this.pruneDrainTimer.unref();
+          }
+        } else if (s.logRetentionDays > 0 && typeof this.store.pruneRequestLogs === "function") {
+          this.store.pruneRequestLogs({ retentionDays: s.logRetentionDays, maxRows });
         }
       } catch {
         // Best effort background housekeeping
@@ -158,7 +186,7 @@ export class AccountPool {
     };
     this.initialPruneTimer = setTimeout(runPrune, 10_000);
     if (typeof this.initialPruneTimer.unref === "function") this.initialPruneTimer.unref();
-    this.pruneTimer = setInterval(runPrune, 60 * 60 * 1000);
+    this.pruneTimer = setInterval(runPrune, PRUNE_INTERVAL_MS);
     if (typeof this.pruneTimer.unref === "function") this.pruneTimer.unref();
   }
 
@@ -174,6 +202,10 @@ export class AccountPool {
     if (this.initialPruneTimer) {
       clearTimeout(this.initialPruneTimer);
       this.initialPruneTimer = null;
+    }
+    if (this.pruneDrainTimer) {
+      clearTimeout(this.pruneDrainTimer);
+      this.pruneDrainTimer = null;
     }
   }
 
@@ -197,17 +229,49 @@ export class AccountPool {
   }
 
   getAccountInFlight(accountId) {
-    return this.inFlightByAccount.get(accountId) || 0;
+    return (this.inFlightByAccount.get(accountId) || 0) + (this.peerInFlightByAccount.get(accountId) || 0);
   }
 
   getTotalInFlight() {
     let total = 0;
     for (const count of this.inFlightByAccount.values()) total += count;
+    for (const count of this.peerInFlightByAccount.values()) total += count;
     return total;
+  }
+
+  getLocalInFlightSnapshot() {
+    const out = {};
+    for (const [id, count] of this.inFlightByAccount) {
+      if (count > 0) out[id] = count;
+    }
+    return out;
+  }
+
+  applyPeerInFlight(countsObj) {
+    this.peerInFlightByAccount.clear();
+    if (!countsObj || typeof countsObj !== "object") return;
+    for (const [id, count] of Object.entries(countsObj)) {
+      const n = Number(count);
+      if (Number.isFinite(n) && n > 0) {
+        this.peerInFlightByAccount.set(id, Math.round(n));
+      }
+    }
   }
 
   clearSessions() {
     this.sessionAffinity.clear();
+    this.clusterBridge?.onClearSessions?.();
+  }
+
+  applyRemoteClearSessions() {
+    this.sessionAffinity.clear();
+  }
+
+  #enabledAccountCount() {
+    if (typeof this.store.getEnabledAccountCount === "function") {
+      return this.store.getEnabledAccountCount();
+    }
+    return this.store.listAccounts().filter((a) => a.enabled).length;
   }
 
   /**
@@ -253,8 +317,9 @@ export class AccountPool {
 
     // Proactively steer traffic away from a 0-remaining account only when another
     // enabled account is available; a sole account should not self-block on header hints.
-    if (status === 429 || this.store.listAccounts().filter((a) => a.enabled).length > 1) {
-      const exhaustedReset = this.#exhaustedResetAt(next);
+    let exhaustedReset = 0;
+    if (status === 429 || this.#enabledAccountCount() > 1) {
+      exhaustedReset = this.#exhaustedResetAt(next);
       if (exhaustedReset > Date.now()) {
         this.store.setAccountCooldown(accountId, {
           until: exhaustedReset,
@@ -262,6 +327,27 @@ export class AccountPool {
           lastError: "Rate limit budget exhausted (from response headers).",
         });
       }
+    }
+
+    if (this.clusterBridge?.onRateLimits) {
+      const now = next.at;
+      const lastReported = this.lastLimitReportAt.get(accountId) || 0;
+      if (status === 429 || exhaustedReset > now || now - lastReported >= LIMIT_REPORT_THROTTLE_MS) {
+        this.lastLimitReportAt.set(accountId, now);
+        this.clusterBridge.onRateLimits(accountId, next);
+      }
+    }
+  }
+
+  applyRemoteRateLimits(accountId, limits) {
+    if (!accountId) return;
+    if (!limits) {
+      this.limitsByAccount.delete(accountId);
+      return;
+    }
+    const prev = this.limitsByAccount.get(accountId);
+    if (!prev || (limits.at || 0) >= (prev.at || 0)) {
+      this.limitsByAccount.set(accountId, limits);
     }
   }
 
@@ -285,14 +371,28 @@ export class AccountPool {
   clearBucketCooldowns(accountId) {
     this.bucketCooldowns.delete(accountId);
     this.transientStreak.delete(accountId);
+    this.clusterBridge?.onClearBucketCooldowns?.(accountId);
+  }
+
+  applyRemoteClearBucketCooldowns(accountId) {
+    this.bucketCooldowns.delete(accountId);
+    this.transientStreak.delete(accountId);
+    this.limitsByAccount.delete(accountId);
+  }
+
+  applyRemoteBucketCooldown(accountId, bucket, until) {
+    this.#setBucketCooldown(accountId, bucket, until);
   }
 
   recordAccountSuccess(accountId) {
     if (!accountId) return;
     this.transientStreak.delete(accountId);
-    // A successful upstream request means any prior account-level error and
-    // cooldown are stale. Clear them so the dashboard returns to "healthy".
-    this.store.clearAccountCooldown(accountId);
+    // Only clear stored cooldown/error when the account actually had a stale failure,
+    // avoiding an unconditional DB write on every successful 200 response.
+    const acc = this.store.getAccount(accountId);
+    if (acc && (acc.cooldownUntil > 0 || acc.cooldownReason !== "" || acc.lastError !== "")) {
+      this.store.clearAccountCooldown(accountId);
+    }
   }
 
   #getBucketCooldownUntil(accountId, bucket) {
@@ -330,27 +430,31 @@ export class AccountPool {
   pinSession(sessionId, accountId) {
     if (!sessionId || !accountId) return;
     const now = Date.now();
-    if (this.sessionAffinity.size >= SESSION_AFFINITY_MAX) {
-      for (const [key, entry] of this.sessionAffinity) {
-        if (entry.expiresAt <= now) this.sessionAffinity.delete(key);
-      }
-      if (this.sessionAffinity.size >= SESSION_AFFINITY_MAX) {
-        const oldestKey = this.sessionAffinity.keys().next().value;
-        if (oldestKey !== undefined) this.sessionAffinity.delete(oldestKey);
-      }
+    const prev = this.sessionAffinity.get(sessionId);
+    const expiresAt = now + SESSION_AFFINITY_TTL_MS;
+    this.sessionAffinity.set(sessionId, { accountId, expiresAt }, { ttl: SESSION_AFFINITY_TTL_MS });
+    // Only propagate new or changed session bindings (or after 10 min renewal)
+    if (
+      this.clusterBridge?.onPinSession &&
+      (!prev || prev.accountId !== accountId || expiresAt - prev.expiresAt >= 10 * 60_000)
+    ) {
+      this.clusterBridge.onPinSession(sessionId, accountId, expiresAt);
     }
-    this.sessionAffinity.set(sessionId, { accountId, expiresAt: now + SESSION_AFFINITY_TTL_MS });
+  }
+
+  applyRemotePinSession(sessionId, accountId, expiresAt) {
+    if (!sessionId || !accountId) return;
+    const now = Date.now();
+    const safeExp = Number(expiresAt) || now + SESSION_AFFINITY_TTL_MS;
+    const remainingTtl = safeExp - now;
+    if (remainingTtl <= 0) return;
+    this.sessionAffinity.set(sessionId, { accountId, expiresAt: safeExp }, { ttl: remainingTtl });
   }
 
   #getPinnedAccountId(sessionId) {
     if (!sessionId) return undefined;
     const entry = this.sessionAffinity.get(sessionId);
-    if (!entry) return undefined;
-    if (entry.expiresAt <= Date.now()) {
-      this.sessionAffinity.delete(sessionId);
-      return undefined;
-    }
-    return entry.accountId;
+    return entry?.accountId;
   }
 
   /**
@@ -401,7 +505,11 @@ export class AccountPool {
     const servesModel = (acc) => {
       if (aliases.length === 0) return true;
       if (!Array.isArray(acc.servedModels) || acc.servedModels.length === 0) return true;
-      const set = new Set(acc.servedModels);
+      const set =
+        typeof this.store.getAccountServedModelsSet === "function"
+          ? this.store.getAccountServedModelsSet(acc.id)
+          : new Set(acc.servedModels);
+      if (!set || set.size === 0) return true;
       return aliases.some((id) => set.has(id));
     };
 
@@ -554,7 +662,7 @@ export class AccountPool {
 
     if (status === 429) {
       const explicitUntil = Math.max(retryAfterMs || 0, headerReset || 0);
-      const enabledCount = this.store.listAccounts().filter((a) => a.enabled).length;
+      const enabledCount = this.#enabledAccountCount();
       const fallbackMs = enabledCount > 1 ? 30_000 : 10_000;
       const until = explicitUntil > now ? explicitUntil : now + fallbackMs;
       this.store.setAccountCooldown(accountId, { until, reason: "429 RATE_LIMIT", lastError: detail });
@@ -566,8 +674,13 @@ export class AccountPool {
       const settings = this.store.getSettings();
       const bucketOrder = this.#bucketOrderFor(settings);
       this.#setBucketCooldown(accountId, bucket, until);
+      this.clusterBridge?.onBucketCooldown?.(accountId, bucket, until);
       // Best-effort live budget refresh so the dashboard bars reflect the exhaustion right away
-      this.refreshAccountBudget(accountId).catch(() => {});
+      if (this.clusterBridge?.onRefreshBudget) {
+        this.clusterBridge.onRefreshBudget(accountId);
+      } else {
+        this.refreshAccountBudget(accountId).catch(() => {});
+      }
 
       const otherBucket = bucketOrder.find((b) => b !== bucket);
       const canFallbackSameAccount =
@@ -602,7 +715,7 @@ export class AccountPool {
       // one slow/dropped connection must not block healthy concurrent traffic.
       // With multiple enabled accounts, apply a brief 15s cooldown only after >= 3
       // consecutive transient failures without an intervening success.
-      const enabledCount = this.store.listAccounts().filter((a) => a.enabled).length;
+      const enabledCount = this.#enabledAccountCount();
       let cooldownUntil = 0;
       if (enabledCount > 1 && count >= 3) {
         cooldownUntil = now + 15_000;

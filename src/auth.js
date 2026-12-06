@@ -37,10 +37,17 @@ export function extractBearerOrHeader(req, altHeader = "x-api-key") {
 }
 
 export class AuthManager {
-  constructor(config, store) {
+  constructor(config, store, options = {}) {
     this.config = config;
     this.store = store;
     this.generatedAdminToken = null;
+    this.proxyOnly = options.proxyOnly === true;
+
+    if (this.proxyOnly) {
+      this.adminHash = "";
+      this.signingKey = Buffer.alloc(0);
+      return;
+    }
 
     if (config.adminToken && config.adminToken.length > 0) {
       this.adminHash = sha256Hex(config.adminToken);

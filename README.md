@@ -46,7 +46,7 @@ Mistral Vibe Gateway 是一个可独立部署的服务端网关。它在本地�
 - **账号批量备份与恢复**：账号池支持一键导出完整 JSON，并在另一台网关批量导入；保留每个账号的 Vibe / Studio Key、Base URL、优先级和启用状态。
 - **内置 Web 控制台**：管理账号、PKCE 登录、模型、网关 API Key、路由策略、预算和请求日志。
 - **账号级流式测试**：从账号卡片选择模型直接发起流式测试，查看 HTTP 状态、首字耗时、总耗时和响应预览；测试不会触发账号冷却、自动切号或写入正式请求统计。
-- **轻量部署**：零第三方 npm 依赖，使用 Node.js 内置 `node:sqlite`，可直接运行或使用 Docker Compose。
+- **多核高并发部署**：内置 `node:cluster` 多 Worker 架构（Primary 单写者 + Worker 纯内存转发）、`undici` 连接池、SQLite 小时级预聚合与批量事务落盘，支持直接运行或 Docker Compose。
 
 ```text
 OpenAI 客户端
@@ -101,9 +101,10 @@ docker compose logs -f
 
 ### 方式二：Node.js 直接运行
 
-要求 **Node.js >= 22.23.1**，推荐 Node.js 24 LTS。项目没有第三方 npm 依赖，不需要执行 `npm install`。
+要求 **Node.js >= 22.23.1**，推荐 Node.js 24 LTS。
 
 ```sh
+npm ci --omit=dev
 cp .env.example .env
 # 编辑 .env，设置 ADMIN_TOKEN
 npm start
@@ -202,6 +203,11 @@ curl http://localhost:3080/v1/chat/completions \
 | `NO_PROXY` | `localhost,127.0.0.1,::1` | 不经过代理的地址列表 |
 | `TRUST_PROXY` | `false` | 位于可信反向代理后时设为 `true` |
 | `MAX_BODY_BYTES` | `33554432` | 请求体上限，默认 32 MB |
+| `WORKERS` | `auto` | Cluster Worker 进程数（`auto` 最多起 16 核，`1` 为单进程，支持 `1-64`） |
+| `LOG_MAX_ROWS` | `200000` | `request_logs` 明细表滚动保留行数上限（不影响小时级汇总统计） |
+| `LOG_FLUSH_INTERVAL_MS` | `1000` | SQLite 批量事务落盘周期（毫秒） |
+| `LOG_ERRORS_ONLY` | `false` | 设为 `true` 时明细表仅记录非 2xx 错误，小时级用量与成本仍全量统计 |
+| `USAGE_CACHE_TTL_MS` | `15000` | 管理后台 `/api/overview` 与 `/api/usage` 统计结果内存缓存时长（毫秒） |
 
 ## 数据与安全
 
@@ -209,7 +215,7 @@ curl http://localhost:3080/v1/chat/completions \
 - 如果没有配置 `ENCRYPTION_KEY`，系统会在 `data/.master.key` 自动生成主密钥。
 - **备份时必须同时备份 `gateway.db` 和 `.master.key`**，否则数据库内的 Mistral 密钥无法解密。
 - `.env`、`data/`、数据库和日志文件均已被 `.gitignore` 忽略，请勿提交到 Git。
-- 管理后台 Cookie 使用 `HttpOnly` 和 `SameSite=Strict`；网关 Key 仅保存 SHA-256 哈希；Mistral 密钥使用 AES-256-GCM 加密。
+- 管理后台 Cookie 使用 `HttpOnly` 和 `SameSite=Strict`；网关 Key 保存 SHA-256 哈希用于鉴权，并同步以 AES-256-GCM 加密保存以便后台随时复制；Mistral 密钥使用 AES-256-GCM 加密。
 - 不要把 `ADMIN_TOKEN` 设置为示例值，不要公开暴露无 TLS 的管理后台。
 - 不要在生产环境启用 `ALLOW_UNAUTHENTICATED_PROXY`，除非服务只在可信内网中使用。
 

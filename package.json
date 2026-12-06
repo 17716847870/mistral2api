@@ -25,7 +25,12 @@
   "main": "src/server.js",
   "scripts": {
     "start": "node --env-file-if-exists=.env --use-env-proxy src/server.js",
-    "dev": "node --env-file-if-exists=.env --use-env-proxy --watch src/server.js",
+    "dev": "WORKERS=1 node --env-file-if-exists=.env --use-env-proxy --watch src/server.js",
     "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "eventsource-parser": "^4.1.3",
+    "lru-cache": "^11.5.4",
+    "undici": "^8.14.1"
   }
 }

@@ -4,6 +4,7 @@ import {
   resolveModelEntry,
 } from "./catalogue.js";
 import { ATTRIBUTION_UA, DEFAULT_BASE_URL, DEFAULT_GATEWAY_SETTINGS } from "./config.js";
+import { upstreamFetch } from "./http-client.js";
 import {
   affinityHeader,
   deriveSessionId,
@@ -239,16 +240,31 @@ export async function handleOpenAiChatCompletions(req, res, { store, pool, auth,
 
       const attemptTimeoutMs = resolveAttemptTimeoutMs(settings, isStream);
 
-      const hardTimeout = AbortSignal.timeout(600_000);
       const attemptAbort = new AbortController();
       let timedOutMessage = "";
       let ftTimer = null;
+      let hardTimer = null;
+      const clearAttemptTimers = () => {
+        if (ftTimer !== null) {
+          clearTimeout(ftTimer);
+          ftTimer = null;
+        }
+        if (hardTimer !== null) {
+          clearTimeout(hardTimer);
+          hardTimer = null;
+        }
+      };
       const clearFtTimer = () => {
         if (ftTimer !== null) {
           clearTimeout(ftTimer);
           ftTimer = null;
         }
       };
+
+      hardTimer = setTimeout(() => {
+        timedOutMessage = "Upstream request hard timeout after 600s";
+        attemptAbort.abort(new Error(timedOutMessage));
+      }, 600_000);
 
       if (attemptTimeoutMs > 0) {
         ftTimer = setTimeout(() => {
@@ -258,13 +274,13 @@ export async function handleOpenAiChatCompletions(req, res, { store, pool, auth,
         }, attemptTimeoutMs);
       }
 
-      const signal = AbortSignal.any([clientAbort.signal, hardTimeout, attemptAbort.signal]);
+      const signal = AbortSignal.any([clientAbort.signal, attemptAbort.signal]);
 
       pool.acquireAccount(account.id);
       try {
         let upstream;
         try {
-          upstream = await fetch(url, {
+          upstream = await upstreamFetch(url, {
             method: "POST",
             headers,
             body: payloadJson,
@@ -581,7 +597,7 @@ export async function handleOpenAiChatCompletions(req, res, { store, pool, auth,
         });
         return;
       } finally {
-        clearFtTimer();
+        clearAttemptTimers();
         pool.releaseAccount(account.id);
       }
     }

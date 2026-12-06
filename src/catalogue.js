@@ -1,4 +1,5 @@
 import { ATTRIBUTION_UA, DEFAULT_BASE_URL } from "./config.js";
+import { upstreamFetch } from "./http-client.js";
 
 /** Canonical thinking levels in escalation order. */
 export const THINKING_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -215,7 +216,7 @@ async function fetchModelsDev(url, signal) {
   ) {
     return MODELS_DEV_CACHE.models;
   }
-  const response = await fetch(url, {
+  const response = await upstreamFetch(url, {
     method: "GET",
     headers: { "user-agent": ATTRIBUTION_UA, accept: "application/json" },
     signal: signal ?? AbortSignal.timeout(6000),
@@ -302,7 +303,7 @@ export async function discoverModelsFromAccount(
   if (!key) throw new Error(`Account "${account.name}" has no API key.`);
   const baseURL = (account.baseURL || DEFAULT_BASE_URL).replace(/\/+$/, "");
 
-  const response = await fetch(`${baseURL}/models`, {
+  const response = await upstreamFetch(`${baseURL}/models`, {
     method: "GET",
     headers: {
       "user-agent": ATTRIBUTION_UA,
@@ -422,7 +423,10 @@ export function defaultReasoningEffort(entry) {
  */
 export function mapReasoningEffort(entry, requested, defaultStrategy = "high") {
   const rawInput = typeof requested === "string" && requested.trim().length > 0 ? requested.trim().toLowerCase() : "";
-  const raw = rawInput === "medium" ? "high" : rawInput;
+  const supportsMedium =
+    Boolean(entry?.wire && typeof entry.wire.medium === "string") ||
+    (Array.isArray(entry?.levels) && entry.levels.includes("medium"));
+  const raw = rawInput === "medium" && !supportsMedium ? "high" : rawInput;
   const level =
     raw !== ""
       ? raw === "none"

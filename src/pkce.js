@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { ATTRIBUTION_UA, DEFAULT_BASE_URL, LEGAL_KEY } from "./config.js";
+import { upstreamFetch } from "./http-client.js";
 
 const DEFAULT_CONSOLE_BASE = "https://console.mistral.ai";
 const SIGN_IN_ATTEMPT_TTL_MS = 5 * 60 * 1000;
@@ -23,7 +24,7 @@ function safeConsoleUrl(value, consoleBase) {
 }
 
 async function fetchJsonUrl(url, init = {}, timeoutMs = 15000) {
-  const response = await fetch(url, {
+  const response = await upstreamFetch(url, {
     ...init,
     redirect: "error",
     signal: AbortSignal.timeout(timeoutMs),

@@ -328,7 +328,62 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
 
     const deletedByCap = store.pruneRequestLogs({ retentionDays: 7, maxRows: 3 });
     assert.equal(deletedByCap, 2);
-    assert.equal(store.getUsageSummary().totals.requests, 3);
+    // Raw request_logs is capped to 3 rows, while usage_hourly preserves 7d aggregate totals
+    assert.equal(store.getRecentRequests().total, 3);
+    assert.equal(store.getUsageSummary().totals.requests, 5);
+  });
+
+  it("backfills usage_hourly and usage_sessions from legacy request_logs on upgrade", () => {
+    const { store } = setupPool();
+    const now = Date.now();
+    // Simulate a legacy DB that has request_logs rows but no rollup migration marker yet
+    store.db.exec("DELETE FROM usage_hourly; DELETE FROM usage_sessions; DELETE FROM settings WHERE key = 'usage_rollups_v1';");
+    store.db
+      .prepare(
+        `INSERT INTO request_logs (
+          created_at, session_id, account_id, account_name, proxy_key_id,
+          model, stream, status, latency_ms, first_token_ms,
+          input_tokens, cache_read_tokens, output_tokens, total_tokens,
+          cost_usd, unpriced_tokens, error
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(now, "legacy-sess", "acc_legacy", "LegacyAcc", "key_legacy", "deepseek-v4-1-flash-1017", 1, 200, 250, 80, 600, 400, 100, 1100, 0.05, 0, "");
+
+    store.migrate();
+    const summary = store.getUsageSummary({ sinceMs: now - 3_600_000 });
+    assert.equal(summary.totals.requests, 1);
+    assert.equal(summary.totals.cacheReadTokens, 400);
+    assert.equal(summary.byModel[0].model, "deepseek-v4-1-flash-1017");
+    const sess = store.getSessionCost("legacy-sess");
+    assert.equal(sess.requests, 1);
+    assert.deepEqual(sess.models, ["deepseek-v4-1-flash-1017"]);
+  });
+
+  it("preserves hourly usage analytics when logErrorsOnly is enabled", () => {
+    const config = loadConfig({ dbPath: ":memory:", seedApiKey: "", logErrorsOnly: true });
+    store = new GatewayStore(config);
+    store.recordRequest({
+      model: "deepseek-v4-1-flash-1017",
+      status: 200,
+      latencyMs: 120,
+      inputTokens: 500,
+      outputTokens: 100,
+      totalTokens: 600,
+      costUsd: 0.002,
+    });
+    store.recordRequest({
+      model: "deepseek-v4-1-flash-1017",
+      status: 502,
+      latencyMs: 40,
+      error: "bad gateway",
+    });
+
+    assert.equal(store.getUsageTotals().totals.requests, 2);
+    assert.equal(store.getUsageTotals().totals.successRequests, 1);
+    assert.equal(store.getUsageTotals().totals.errorRequests, 1);
+    // Raw request_logs only persisted the error row
+    assert.equal(store.getRecentRequests().total, 1);
+    assert.equal(store.getRecentRequests().items[0].status, 502);
   });
 
   it("reports token usage and estimated cost for every gateway API key", () => {

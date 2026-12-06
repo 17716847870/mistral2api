@@ -1,6 +1,26 @@
+import { LRUCache } from "lru-cache";
 import { runAccountStreamTest } from "./account-test.js";
 import { buildMergedCatalogue, resolveModelEntry } from "./catalogue.js";
 import { APP_VERSION } from "./config.js";
+
+export class AdminResponseCache {
+  constructor({ max = 128 } = {}) {
+    this.cache = new LRUCache({ max });
+  }
+
+  get(key) {
+    return this.cache.get(key);
+  }
+
+  set(key, value, ttlMs) {
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) return;
+    this.cache.set(key, value, { ttl: ttlMs });
+  }
+
+  invalidateAll() {
+    this.cache.clear();
+  }
+}
 
 export function sendJson(res, status, body, extraHeaders = {}) {
   if (res.writableEnded) return;
@@ -121,9 +141,21 @@ function rangeToSinceMs(range) {
 /**
  * Dispatch all `/api/*` admin dashboard routes.
  */
-export async function handleAdminApi(req, res, url, { config, store, auth, pool, pkce, body, startedAt }) {
+export async function handleAdminApi(req, res, url, { config, store, auth, pool, pkce, body, startedAt, adminCache }) {
   const pathname = url.pathname;
   const method = String(req.method ?? "GET").toUpperCase();
+  const usageCacheTtlMs = Number.isFinite(Number(config?.usageCacheTtlMs)) ? Number(config.usageCacheTtlMs) : 15_000;
+  const cachedOrCompute = (cacheKey, bypass, compute) => {
+    if (!bypass && adminCache && usageCacheTtlMs > 0) {
+      const hit = adminCache.get(cacheKey);
+      if (hit !== undefined) return hit;
+    }
+    const value = compute();
+    if (adminCache && usageCacheTtlMs > 0) {
+      adminCache.set(cacheKey, value, usageCacheTtlMs);
+    }
+    return value;
+  };
 
   // --- Public Auth Endpoints ------------------------------------------------
   if (pathname === "/api/auth/status" && method === "GET") {
@@ -171,10 +203,18 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
   try {
     // --- Overview -----------------------------------------------------------
     if (pathname === "/api/overview" && method === "GET") {
+      const bypassCache = url.searchParams.get("refresh") === "1";
       const poolSummary = pool.getPoolSummary();
-      const usage24h = store.getUsageTotals({ sinceMs: rangeToSinceMs("24h") });
-      const usage7d = store.getUsageTotals({ sinceMs: rangeToSinceMs("7d") });
-      const proxyKeys = store.listProxyKeys();
+      const usage24h = cachedOrCompute("overview:usage24h", bypassCache, () =>
+        store.getUsageTotals({ sinceMs: rangeToSinceMs("24h") }),
+      );
+      const usage7d = cachedOrCompute("overview:usage7d", bypassCache, () =>
+        store.getUsageTotals({ sinceMs: rangeToSinceMs("7d") }),
+      );
+      const activeDbKeyCount =
+        typeof store.getActiveProxyKeyCount === "function"
+          ? store.getActiveProxyKeyCount()
+          : store.listProxyKeys().filter((k) => k.enabled).length;
       sendJson(res, 200, {
         version: APP_VERSION,
         uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
@@ -185,7 +225,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
         proxyAuth: {
           allowUnauthenticatedProxy: config.allowUnauthenticatedProxy,
           staticKeyCount: config.proxyApiKeys.length,
-          activeDbKeyCount: proxyKeys.filter((k) => k.enabled).length,
+          activeDbKeyCount,
         },
       });
       return;
@@ -214,6 +254,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
         }
         pool.discoverAccountModels(account.id).catch(() => {});
       }
+      adminCache?.invalidateAll();
       sendJson(res, 201, { ok: true, account });
       return;
     }
@@ -305,6 +346,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
       }
 
       const refreshed = imported.map((acc) => store.getAccount(acc.id) ?? acc);
+      adminCache?.invalidateAll();
       sendJson(res, 200, {
         ok: true,
         imported: refreshed,
@@ -374,6 +416,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
           settings,
           bucket,
         });
+        if (result.ok) pool.recordAccountSuccess(accountId);
         sendJson(res, 200, result);
         return;
       }
@@ -399,6 +442,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
           pool.refreshAccountBudget(accountId).catch(() => {});
         }
         sendJson(res, 200, { ok: true, account: store.getAccount(accountId) });
+        adminCache?.invalidateAll();
         return;
       }
       if (method === "DELETE") {
@@ -409,6 +453,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
         }
         pool.limitsByAccount.delete(accountId);
         pool.clearBucketCooldowns(accountId);
+        adminCache?.invalidateAll();
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -480,6 +525,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
 
     if (pathname === "/api/api-keys" && method === "POST") {
       const created = store.createProxyKey({ name: body?.name });
+      adminCache?.invalidateAll();
       sendJson(res, 201, { ok: true, key: created.record, plaintext: created.plaintext });
       return;
     }
@@ -497,6 +543,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
           sendJson(res, 404, { error: "API key not found." });
           return;
         }
+        adminCache?.invalidateAll();
         sendJson(res, 200, { ok: true, keys: store.listProxyKeys() });
         return;
       }
@@ -506,6 +553,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
           sendJson(res, 404, { error: "API key not found." });
           return;
         }
+        adminCache?.invalidateAll();
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -550,15 +598,18 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
 
     if (pathname === "/api/usage" && method === "GET") {
       const range = url.searchParams.get("range") || "7d";
+      const bypassCache = url.searchParams.get("refresh") === "1";
       const includeRecent = url.searchParams.get("recent") !== "0";
       const limitRecent = includeRecent
         ? Math.min(200, Math.max(10, Number(url.searchParams.get("limit")) || 50))
         : 0;
-      const summary = store.getUsageSummary({
-        sinceMs: rangeToSinceMs(range),
-        limitRecent,
-        limitSessions: 15,
-      });
+      const summary = cachedOrCompute(`usage:${range}:${limitRecent}`, bypassCache, () =>
+        store.getUsageSummary({
+          sinceMs: rangeToSinceMs(range),
+          limitRecent,
+          limitSessions: 15,
+        }),
+      );
       sendJson(res, 200, { ok: true, range, ...summary });
       return;
     }
