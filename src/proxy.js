@@ -150,7 +150,10 @@ export async function handleOpenAiChatCompletions(req, res, { store, pool, auth,
   const sessionId = deriveSessionId(req.headers, body);
   const isStream = body.stream === true;
 
-  const { candidates, soonestRetryAt, blockedReason, totalAccounts } = pool.selectCandidates({ modelId, sessionId });
+  const { candidates, maxAttempts, soonestRetryAt, blockedReason, totalAccounts } = pool.selectCandidates({
+    modelId,
+    sessionId,
+  });
 
   const payloadByBucket = new Map();
   const payloadFor = (bucket) => {
@@ -208,11 +211,14 @@ export async function handleOpenAiChatCompletions(req, res, { store, pool, auth,
   req.on("close", onClientClose);
 
   let failovers = 0;
+  let attemptsExecuted = 0;
+  const attemptLimit = Math.max(1, Number(maxAttempts) || settings.maxFailoverAttempts || 3);
   let lastAccount = null;
   let lastFailure = { status: 502, message: "Upstream request failed", type: "api_error", code: "upstream_error" };
   const skippedAccountIds = new Set();
 
   const hasMoreCandidatesAfter = (index) => {
+    if (attemptsExecuted >= attemptLimit) return false;
     for (let i = index + 1; i < candidates.length; i += 1) {
       if (!skippedAccountIds.has(candidates[i].account.id)) return true;
     }
@@ -221,8 +227,10 @@ export async function handleOpenAiChatCompletions(req, res, { store, pool, auth,
 
   try {
     for (let attempt = 0; attempt < candidates.length; attempt += 1) {
+      if (attemptsExecuted >= attemptLimit) break;
       const { account, bucket } = candidates[attempt];
       if (skippedAccountIds.has(account.id)) continue;
+      attemptsExecuted += 1;
       lastAccount = account;
 
       const { payloadJson, offloadedImages } = payloadFor(bucket);

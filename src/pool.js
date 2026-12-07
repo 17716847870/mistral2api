@@ -459,8 +459,9 @@ export class AccountPool {
 
   /**
    * Select an ordered list of `{ account, bucket }` candidates for a request.
-   * In `vibe_then_api` mode, Vibe Code buckets across healthy accounts are tried
-   * first, automatically switching to Studio / API buckets when Vibe is exhausted.
+   * Each account independently chooses its active bucket (`vibe` while available,
+   * automatically switching to `api` once its own Vibe budget is exhausted) and
+   * participates equally in whole-pool routing.
    */
   selectCandidates({ modelId = "", sessionId = "", excludeIds = new Set() } = {}) {
     const now = Date.now();
@@ -529,51 +530,58 @@ export class AccountPool {
     const softCap = Number.isFinite(settings.maxConcurrentPerAccount) ? settings.maxConcurrentPerAccount : 0;
     const inFlightOf = (acc) => this.getAccountInFlight(acc.id);
     const isOverCap = (acc) => softCap > 0 && inFlightOf(acc) >= softCap;
+    const usagePctOf = (entry) => usagePctFor(entry.account, entry.primaryBucket);
 
-    const sortWithinTier = (group, bucket) => {
+    const sortWithinTier = (group) => {
       if (group.length <= 1) return [...group];
       const copy = [...group];
       if (settings.routingStrategy === "least_busy") {
-        copy.sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt);
+        copy.sort((a, b) => a.account.priority - b.account.priority || a.account.createdAt - b.account.createdAt);
         const offset = rrOffset % copy.length;
         const rotated = [...copy.slice(offset), ...copy.slice(0, offset)];
-        const rank = new Map(rotated.map((acc, idx) => [acc.id, idx]));
+        const rank = new Map(rotated.map((entry, idx) => [entry.account.id, idx]));
         return rotated.sort(
           (a, b) =>
-            inFlightOf(a) - inFlightOf(b) ||
-            a.priority - b.priority ||
-            usagePctFor(a, bucket) - usagePctFor(b, bucket) ||
-            (rank.get(a.id) ?? 0) - (rank.get(b.id) ?? 0),
+            inFlightOf(a.account) - inFlightOf(b.account) ||
+            a.account.priority - b.account.priority ||
+            usagePctOf(a) - usagePctOf(b) ||
+            (rank.get(a.account.id) ?? 0) - (rank.get(b.account.id) ?? 0),
         );
       }
       if (settings.routingStrategy === "round_robin") {
-        copy.sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt);
+        copy.sort((a, b) => a.account.priority - b.account.priority || a.account.createdAt - b.account.createdAt);
         const offset = rrOffset % copy.length;
         return [...copy.slice(offset), ...copy.slice(0, offset)];
       }
       if (settings.routingStrategy === "lowest_usage") {
         return copy.sort(
-          (a, b) => usagePctFor(a, bucket) - usagePctFor(b, bucket) || a.priority - b.priority || a.lastUsedAt - b.lastUsedAt,
+          (a, b) =>
+            usagePctOf(a) - usagePctOf(b) ||
+            a.account.priority - b.account.priority ||
+            a.account.lastUsedAt - b.account.lastUsedAt,
         );
       }
       return copy.sort(
-        (a, b) => a.priority - b.priority || usagePctFor(a, bucket) - usagePctFor(b, bucket) || a.lastUsedAt - b.lastUsedAt,
+        (a, b) =>
+          a.account.priority - b.account.priority ||
+          usagePctOf(a) - usagePctOf(b) ||
+          a.account.lastUsedAt - b.account.lastUsedAt,
       );
     };
 
-    const sortGroup = (group, bucket) => {
+    const sortGroup = (group) => {
       if (group.length <= 1) return [...group];
-      if (softCap <= 0) return sortWithinTier(group, bucket);
-      const underCap = group.filter((acc) => !isOverCap(acc));
+      if (softCap <= 0) return sortWithinTier(group);
+      const underCap = group.filter((entry) => !isOverCap(entry.account));
       const overCap = group
-        .filter((acc) => isOverCap(acc))
+        .filter((entry) => isOverCap(entry.account))
         .sort(
           (a, b) =>
-            inFlightOf(a) - inFlightOf(b) ||
-            a.priority - b.priority ||
-            usagePctFor(a, bucket) - usagePctFor(b, bucket),
+            inFlightOf(a.account) - inFlightOf(b.account) ||
+            a.account.priority - b.account.priority ||
+            usagePctOf(a) - usagePctOf(b),
         );
-      return [...sortWithinTier(underCap, bucket), ...overCap];
+      return [...sortWithinTier(underCap), ...overCap];
     };
 
     const pinnedId = settings.stickySession && sessionId ? this.#getPinnedAccountId(sessionId) : undefined;
@@ -586,58 +594,82 @@ export class AccountPool {
       candidates.push({ account, bucket });
     };
 
-    // Pass 1: Non-cooled-down, non-exhausted buckets in configured order (vibe -> api)
-    for (const bucket of bucketOrder) {
-      const available = [];
-      for (const acc of ready) {
+    // Pass 1: Determine each account's active bucket independently (vibe -> api),
+    // then schedule all accounts with available budget together across the whole pool.
+    const activeEntries = [];
+    for (const acc of ready) {
+      const availBuckets = [];
+      for (const bucket of bucketOrder) {
         const bCooldown = this.#getBucketCooldownUntil(acc.id, bucket);
         if (bCooldown > now) {
           soonestRetryAt = soonestRetryAt === 0 ? bCooldown : Math.min(soonestRetryAt, bCooldown);
           continue;
         }
         if (this.#isBucketSnapshotExhausted(acc, bucket)) continue;
-        available.push(acc);
+        availBuckets.push(bucket);
       }
+      if (availBuckets.length > 0) {
+        activeEntries.push({
+          account: acc,
+          primaryBucket: availBuckets[0],
+          fallbackBuckets: availBuckets.slice(1),
+        });
+      }
+    }
 
-      const preferred = sortGroup(available.filter((acc) => servesModel(acc)), bucket);
-      const tierFallback = sortGroup(available.filter((acc) => !servesModel(acc)), bucket);
+    const preferred = sortGroup(activeEntries.filter((entry) => servesModel(entry.account)));
+    const tierFallback = sortGroup(activeEntries.filter((entry) => !servesModel(entry.account)));
 
-      if (pinnedId) {
-        const idx = preferred.findIndex((a) => a.id === pinnedId);
-        if (idx > 0) {
-          const pinnedAcc = preferred[idx];
-          const hasUnderCapAlternative = preferred.some((a) => a.id !== pinnedId && !isOverCap(a));
-          // Keep sticky session pinned for cache hits unless the pinned account has hit its
-          // soft concurrency cap and a less-busy healthy account is available to absorb overflow.
-          if (!isOverCap(pinnedAcc) || !hasUnderCapAlternative) {
-            preferred.splice(idx, 1);
-            preferred.unshift(pinnedAcc);
-          }
+    if (pinnedId) {
+      const idx = preferred.findIndex((entry) => entry.account.id === pinnedId);
+      if (idx > 0) {
+        const pinnedEntry = preferred[idx];
+        const hasUnderCapAlternative = preferred.some(
+          (entry) => entry.account.id !== pinnedId && !isOverCap(entry.account),
+        );
+        // Keep sticky session pinned for cache hits unless the pinned account has hit its
+        // soft concurrency cap and a less-busy healthy account is available to absorb overflow.
+        if (!isOverCap(pinnedEntry.account) || !hasUnderCapAlternative) {
+          preferred.splice(idx, 1);
+          preferred.unshift(pinnedEntry);
         }
       }
+    }
 
-      for (const acc of [...preferred, ...tierFallback]) {
-        pushCandidate(acc, bucket);
+    for (const entry of [...preferred, ...tierFallback]) {
+      pushCandidate(entry.account, entry.primaryBucket);
+      for (const fallbackBucket of entry.fallbackBuckets) {
+        pushCandidate(entry.account, fallbackBucket);
       }
     }
 
     // Pass 2: If every bucket's cached snapshot looked full (e.g., stale snapshot after monthly reset)
     // and is NOT actively cooled down at runtime, still allow a probe attempt so stale snapshots never deadlock.
     if (candidates.length === 0) {
-      for (const bucket of bucketOrder) {
-        const nonCooled = ready.filter((acc) => this.#getBucketCooldownUntil(acc.id, bucket) <= now);
-        for (const acc of sortGroup(nonCooled, bucket)) {
-          pushCandidate(acc, bucket);
+      const probeEntries = [];
+      for (const acc of ready) {
+        const nonCooled = bucketOrder.filter((bucket) => this.#getBucketCooldownUntil(acc.id, bucket) <= now);
+        if (nonCooled.length > 0) {
+          probeEntries.push({
+            account: acc,
+            primaryBucket: nonCooled[0],
+            fallbackBuckets: nonCooled.slice(1),
+          });
+        }
+      }
+      for (const entry of sortGroup(probeEntries)) {
+        pushCandidate(entry.account, entry.primaryBucket);
+        for (const fallbackBucket of entry.fallbackBuckets) {
+          pushCandidate(entry.account, fallbackBucket);
         }
       }
     }
 
-    const maxAttempts = Math.min(
-      candidates.length,
-      Math.max(bucketOrder.length, settings.maxFailoverAttempts || 3),
-    );
+    const maxAttempts = Math.max(bucketOrder.length, settings.maxFailoverAttempts || 3);
+    const maxCandidates = Math.min(candidates.length, maxAttempts * Math.max(1, bucketOrder.length));
     return {
-      candidates: candidates.slice(0, maxAttempts),
+      candidates: candidates.slice(0, maxCandidates),
+      maxAttempts,
       soonestRetryAt,
       blockedReason: candidates.length === 0 ? "quota" : "",
       totalAccounts: allAccounts.length,
