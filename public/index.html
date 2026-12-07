@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>Mistral Vibe Gateway</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/styles.css?v=7">
+  <link rel="stylesheet" href="/styles.css?v=8">
 </head>
 <body>
   <div id="live-status" class="visually-hidden" role="status" aria-live="polite"></div>
@@ -108,7 +108,74 @@
           </div>
         </div>
 
-        <div id="accounts-grid" class="account-grid"></div>
+        <div class="card table-card accounts-panel-card">
+          <div class="accounts-toolbar">
+            <div class="accounts-toolbar-left">
+              <search class="search-form accounts-search-form">
+                <form id="account-search-form">
+                  <label for="account-search-input" class="visually-hidden">搜索账号</label>
+                  <input
+                    id="account-search-input"
+                    name="q"
+                    type="search"
+                    placeholder="按账号名称、Key 或套餐搜索…"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                  >
+                </form>
+              </search>
+              <div class="segmented" role="group" aria-label="账号状态筛选" id="account-filter-group">
+                <button type="button" class="seg-btn" data-account-filter="all" aria-pressed="true">全部</button>
+                <button type="button" class="seg-btn" data-account-filter="vibe" aria-pressed="false">Vibe</button>
+                <button type="button" class="seg-btn" data-account-filter="api" aria-pressed="false">Studio/API</button>
+                <button type="button" class="seg-btn" data-account-filter="cooling" aria-pressed="false">冷却中</button>
+                <button type="button" class="seg-btn" data-account-filter="disabled" aria-pressed="false">已停用</button>
+              </div>
+            </div>
+            <div class="accounts-toolbar-right">
+              <span id="accounts-count-label" class="hint tabular">共 0 个账号</span>
+              <label class="accounts-pagesize-wrap">
+                <span class="visually-hidden">每页条数</span>
+                <select id="accounts-page-size" class="select-sm" aria-label="每页显示条数">
+                  <option value="10">10 条/页</option>
+                  <option value="20" selected>20 条/页</option>
+                  <option value="50">50 条/页</option>
+                  <option value="100">100 条/页</option>
+                </select>
+              </label>
+            </div>
+          </div>
+
+          <div tabindex="0" role="region" aria-labelledby="accounts-table-caption" class="table-wrapper accounts-table-wrapper">
+            <table class="data-table compact accounts-table">
+              <caption id="accounts-table-caption" class="visually-hidden">Mistral 账号池与额度列表</caption>
+              <thead>
+                <tr>
+                  <th scope="col">启用</th>
+                  <th scope="col">账号 / 密钥</th>
+                  <th scope="col">状态 / 当前通道</th>
+                  <th scope="col">并发</th>
+                  <th scope="col">Vibe Code 额度</th>
+                  <th scope="col">Studio / API 额度</th>
+                  <th scope="col">操作</th>
+                </tr>
+              </thead>
+              <tbody id="accounts-tbody"></tbody>
+            </table>
+          </div>
+
+          <div class="accounts-footer" id="accounts-pagination-bar">
+            <span id="accounts-range-label" class="hint tabular">第 0–0 条 / 共 0 条</span>
+            <div class="btn-row pagination-controls" aria-label="账号列表分页">
+              <button type="button" id="accounts-page-first" class="btn btn-sm" disabled>首页</button>
+              <button type="button" id="accounts-page-prev" class="btn btn-sm" disabled>上一页</button>
+              <span id="accounts-page-label" class="hint tabular">第 1 / 1 页</span>
+              <button type="button" id="accounts-page-next" class="btn btn-sm" disabled>下一页</button>
+              <button type="button" id="accounts-page-last" class="btn btn-sm" disabled>末页</button>
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- TAB 2: Models Catalogue -->
@@ -729,6 +796,6 @@
     </form>
   </dialog>
 
-  <script type="module" src="/app.js?v=12"></script>
+  <script type="module" src="/app.js?v=13"></script>
 </body>
 </html>

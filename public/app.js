@@ -5,6 +5,10 @@ const state = {
   activeTab: "accounts",
   overview: null,
   accounts: [],
+  accountFilter: "",
+  accountStatusFilter: "all",
+  accountsPage: 1,
+  accountsPageSize: 20,
   models: [],
   modelFilter: "",
   usageRange: "7d",
@@ -321,7 +325,7 @@ function switchTab(tab) {
 
 /* --- Rendering: Overview & Accounts -------------------------------------- */
 
-function buildMeter(label, meter, failed = false) {
+function buildCompactMeter(label, meter, failed = false) {
   const pct = meter && typeof meter.percent === "number" ? Math.max(0, Math.min(100, meter.percent)) : null;
   const hot = pct !== null && pct >= 90;
   const moneyText =
@@ -337,17 +341,12 @@ function buildMeter(label, meter, failed = false) {
 
   return el(
     "div",
-    { className: "meter" },
+    { className: "meter-compact", title: resetDate ? `${label}: ${moneyText} (${resetDate})` : `${label}: ${moneyText}` },
     el(
       "div",
-      { className: "meter-row" },
-      el("span", { className: "meter-label" }, label),
-      el(
-        "span",
-        { className: "meter-nums" },
-        el("span", { className: `meter-pct${hot ? " hot" : ""}` }, pct === null ? "—" : `${pct.toFixed(1)}%`),
-        el("span", { className: "hint" }, moneyText),
-      ),
+      { className: "meter-compact-head" },
+      el("span", { className: `meter-pct${hot ? " hot" : ""}` }, pct === null ? "—" : `${pct.toFixed(1)}%`),
+      el("span", { className: "hint" }, moneyText),
     ),
     el("progress", {
       className: `meter-progress${hot ? " hot" : ""}`,
@@ -355,7 +354,7 @@ function buildMeter(label, meter, failed = false) {
       value: String(pct === null ? 0 : pct),
       "aria-label": `${label}: ${pct === null ? "未读取" : pct.toFixed(1) + "%"}`,
     }),
-    resetDate ? el("span", { className: "hint" }, resetDate) : null,
+    resetDate ? el("span", { className: "meter-compact-reset" }, resetDate) : null,
   );
 }
 
@@ -422,23 +421,87 @@ function renderOverview() {
   );
 }
 
-function renderAccounts() {
-  const grid = $("accounts-grid");
-  clearNode(grid);
+function getFilteredAccounts() {
+  const query = state.accountFilter.trim().toLowerCase();
+  const statusFilter = state.accountStatusFilter || "all";
+  const now = Date.now();
 
-  if (state.accounts.length === 0) {
-    grid.append(
+  return state.accounts.filter((acc) => {
+    const cooling = acc.effectiveCooldownUntil > now;
+    if (statusFilter === "vibe" && (!acc.enabled || cooling || acc.activeBucket !== "vibe")) return false;
+    if (statusFilter === "api" && (!acc.enabled || cooling || acc.activeBucket !== "api")) return false;
+    if (statusFilter === "cooling" && !cooling) return false;
+    if (statusFilter === "disabled" && acc.enabled) return false;
+
+    if (!query) return true;
+    return (
+      String(acc.name || "").toLowerCase().includes(query) ||
+      String(acc.apiKeyHint || "").toLowerCase().includes(query) ||
+      String(acc.studioKeyHint || "").toLowerCase().includes(query) ||
+      String(acc.plan || "").toLowerCase().includes(query)
+    );
+  });
+}
+
+function renderAccounts() {
+  const tbody = $("accounts-tbody");
+  clearNode(tbody);
+
+  const filtered = getFilteredAccounts();
+  const totalAll = state.accounts.length;
+  const totalFiltered = filtered.length;
+  const pageSize = Math.max(10, Number(state.accountsPageSize) || 20);
+  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
+  state.accountsPage = Math.min(Math.max(1, state.accountsPage), totalPages);
+
+  const startIdx = (state.accountsPage - 1) * pageSize;
+  const pageItems = filtered.slice(startIdx, startIdx + pageSize);
+
+  $("accounts-count-label").textContent =
+    totalFiltered === totalAll
+      ? `共 ${totalAll} 个账号`
+      : `筛选出 ${totalFiltered} / 共 ${totalAll} 个账号`;
+  $("accounts-range-label").textContent =
+    totalFiltered === 0
+      ? "第 0–0 条 / 共 0 条"
+      : `第 ${startIdx + 1}–${startIdx + pageItems.length} 条 / 共 ${totalFiltered} 条`;
+  $("accounts-page-label").textContent = `第 ${state.accountsPage} / ${totalPages} 页`;
+  $("accounts-page-first").disabled = state.accountsPage <= 1;
+  $("accounts-page-prev").disabled = state.accountsPage <= 1;
+  $("accounts-page-next").disabled = state.accountsPage >= totalPages;
+  $("accounts-page-last").disabled = state.accountsPage >= totalPages;
+
+  if (totalAll === 0) {
+    tbody.append(
       el(
-        "div",
-        { className: "card empty-state" },
-        el("p", null, "账号池为空。请点击上方「Mistral 浏览器登录 (PKCE)」或「手动添加账号」绑定您的第一个 Mistral 账号。"),
+        "tr",
+        null,
+        el(
+          "td",
+          { colspan: "7", className: "empty-state" },
+          "账号池为空。请点击上方「Mistral 浏览器登录 (PKCE)」或「手动添加账号」绑定您的第一个 Mistral 账号。",
+        ),
       ),
     );
     return;
   }
 
-  for (const acc of state.accounts) {
-    const now = Date.now();
+  if (pageItems.length === 0) {
+    tbody.append(
+      el(
+        "tr",
+        null,
+        el("td", { colspan: "7", className: "empty-state" }, "没有匹配当前筛选条件的账号。"),
+      ),
+    );
+    return;
+  }
+
+  const mode = state.settings?.budgetFallbackMode || "vibe_then_api";
+  const softCap = Number(state.settings?.maxConcurrentPerAccount) || 0;
+  const now = Date.now();
+
+  for (const acc of pageItems) {
     const cooling = acc.effectiveCooldownUntil > now;
     const bucketCooling = (acc.vibeCooldownUntil || 0) > now || (acc.apiCooldownUntil || 0) > now;
     const statusChip = !acc.enabled
@@ -448,6 +511,7 @@ function renderAccounts() {
             "span",
             {
               className: "chip chip-danger",
+              title: `预计 ${formatDateTime(acc.effectiveCooldownUntil)} 自动恢复`,
               dataset: {
                 cooldownUntil: String(acc.effectiveCooldownUntil),
                 countdownPrefix: "冷却中 · ",
@@ -457,233 +521,229 @@ function renderAccounts() {
           )
         : el("span", { className: "chip chip-success" }, "健康");
 
-    const rateLimited = cooling && /429|RATE_LIMIT/i.test(acc.cooldownReason || "");
-    const cooldownPanel = cooling
-      ? el(
-          "div",
-          { className: "account-cooldown" },
-          el(
-            "div",
-            { className: "account-cooldown-head" },
-            el("span", { className: "account-cooldown-label" }, rateLimited ? "429 限流冷却中" : "账号冷却中"),
-            el(
-              "strong",
-              {
-                className: "account-cooldown-timer",
-                dataset: {
-                  cooldownUntil: String(acc.effectiveCooldownUntil),
-                  countdownPrefix: "",
-                },
-              },
-              formatCountdown(acc.effectiveCooldownUntil),
-            ),
-          ),
-          el("span", { className: "hint" }, `预计 ${formatDateTime(acc.effectiveCooldownUntil)} 自动恢复`),
-        )
-      : null;
-
-    const mode = state.settings?.budgetFallbackMode || "vibe_then_api";
     const bucketChip =
       !acc.enabled || cooling
         ? null
         : acc.activeBucket === "api" && mode === "vibe_then_api"
-          ? el("span", { className: "chip chip-warn" }, "已自动切至 Studio/API")
+          ? el("span", { className: "chip chip-warn" }, "Studio/API")
           : acc.activeBucket === "vibe"
-            ? el("span", { className: "chip chip-neutral" }, "当前: Vibe Code")
+            ? el("span", { className: "chip chip-neutral" }, "Vibe Code")
             : acc.activeBucket === "api"
-              ? el("span", { className: "chip chip-neutral" }, "当前: Studio/API")
+              ? el("span", { className: "chip chip-neutral" }, "Studio/API")
               : el("span", { className: "chip chip-danger" }, "双额度已满");
 
-    const softCap = Number(state.settings?.maxConcurrentPerAccount) || 0;
     const inFlight = Number(acc.inFlight) || 0;
     const busy = softCap > 0 && inFlight >= softCap;
     const concurrencyChip = !acc.enabled
-      ? null
+      ? el("span", { className: "hint" }, "—")
       : el(
           "span",
           {
             className: `chip tabular ${busy ? "chip-warn" : inFlight > 0 ? "chip-success" : "chip-neutral"}`,
             title: softCap > 0 ? `当前在途并发 ${inFlight} / 软上限 ${softCap}` : `当前在途并发 ${inFlight}`,
           },
-          softCap > 0 ? `并发 ${inFlight}/${softCap}` : `并发 ${inFlight}`,
+          softCap > 0 ? `${inFlight}/${softCap}` : String(inFlight),
         );
 
-    const card = el(
-      "article",
-      { className: `card account-card${acc.enabled ? "" : " disabled"}` },
+    const errText = acc.budgetError
+      ? `额度读取错误: ${acc.budgetError}`
+      : acc.lastError
+        ? `${acc.cooldownReason || "ERROR"}: ${acc.lastError}`
+        : "";
+
+    const tr = el(
+      "tr",
+      { className: acc.enabled ? "" : "row-disabled" },
       el(
-        "div",
-        { className: "account-head" },
+        "td",
+        { className: "account-toggle-cell", dataset: { label: "启用" } },
+        el("input", {
+          type: "checkbox",
+          checked: acc.enabled,
+          "aria-label": `启用账号 ${acc.name}`,
+          onChange: async (e) => {
+            try {
+              await api(`/api/accounts/${encodeURIComponent(acc.id)}`, {
+                method: "PATCH",
+                body: JSON.stringify({ enabled: e.target.checked }),
+              });
+              await loadOverviewAndAccounts();
+              showBanner(`账号「${acc.name}」已${e.target.checked ? "启用" : "停用"}。`);
+            } catch (err) {
+              e.target.checked = !e.target.checked;
+              showBanner(err.message, "error");
+            }
+          },
+        }),
+      ),
+      el(
+        "td",
+        { dataset: { label: "账号 / 密钥" } },
         el(
           "div",
-          { className: "stack-sm" },
+          { className: "account-identity" },
           el(
             "div",
-            { className: "account-title-row" },
-            el("span", { className: "account-name" }, acc.name),
-            statusChip,
-            concurrencyChip,
-            bucketChip,
+            { className: "account-identity-head" },
+            el("span", { className: "account-name-cell", title: acc.name }, acc.name),
             acc.plan ? el("span", { className: "chip chip-neutral" }, acc.plan) : null,
           ),
           el(
             "div",
-            { className: "account-meta" },
+            { className: "account-submeta" },
             el("span", { className: "mono" }, `Key: ${acc.apiKeyHint || "—"}`),
             acc.hasStudioKey ? el("span", { className: "mono" }, `Studio: ${acc.studioKeyHint}`) : null,
-            el("span", null, `优先级 ${acc.priority}`),
-            el(
-              "span",
-              null,
-              acc.servedModels.length > 0 ? `已发现 ${acc.servedModels.length} 个模型` : "未同步模型",
-            ),
+            el("span", null, `P${acc.priority}`),
+            el("span", null, acc.servedModels.length > 0 ? `${acc.servedModels.length} 模型` : "未同步"),
           ),
-        ),
-        el(
-          "label",
-          { className: "choice-row", title: "启用或停用该账号" },
-          el("input", {
-            type: "checkbox",
-            checked: acc.enabled,
-            onChange: async (e) => {
-              try {
-                await api(`/api/accounts/${encodeURIComponent(acc.id)}`, {
-                  method: "PATCH",
-                  body: JSON.stringify({ enabled: e.target.checked }),
-                });
-                await loadOverviewAndAccounts();
-                showBanner(`账号「${acc.name}」已${e.target.checked ? "启用" : "停用"}。`);
-              } catch (err) {
-                e.target.checked = !e.target.checked;
-                showBanner(err.message, "error");
-              }
-            },
-          }),
-          el("span", { className: "hint" }, "启用"),
+          errText ? el("div", { className: "account-error-line", title: errText }, errText) : null,
         ),
       ),
-      cooldownPanel,
-      buildMeter("Vibe Code 额度", acc.vibe, Boolean(acc.budgetError)),
-      buildMeter("Studio / API 额度", acc.apiMeter, Boolean(acc.budgetError)),
-      acc.budgetError ? el("div", { className: "field-error" }, `额度读取错误: ${acc.budgetError}`) : null,
-      acc.lastError
-        ? el("div", { className: "hint" }, `最近上游异常 (${acc.cooldownReason || "ERROR"}): ${acc.lastError}`)
-        : null,
       el(
-        "div",
-        { className: "account-actions" },
+        "td",
+        { dataset: { label: "状态 / 当前通道" } },
         el(
-          "button",
-          {
-            type: "button",
-            className: "btn btn-sm",
-            onClick: async (e) => {
-              e.target.disabled = true;
-              try {
-                await api(`/api/accounts/${encodeURIComponent(acc.id)}/refresh-budget`, { method: "POST" });
-                await loadOverviewAndAccounts();
-                showBanner(`已刷新「${acc.name}」额度。`);
-              } catch (err) {
-                showBanner(err.message, "error");
-              } finally {
-                e.target.disabled = false;
-              }
-            },
-          },
-          "刷新额度",
+          "div",
+          { className: "account-status-cell" },
+          statusChip,
+          bucketChip,
+          cooling ? el("span", { className: "hint" }, `预计 ${formatDateTime(acc.effectiveCooldownUntil)} 恢复`) : null,
         ),
+      ),
+      el("td", { dataset: { label: "并发" } }, concurrencyChip),
+      el(
+        "td",
+        { className: "account-meter-cell", dataset: { label: "Vibe Code 额度" } },
+        buildCompactMeter("Vibe Code", acc.vibe, Boolean(acc.budgetError)),
+      ),
+      el(
+        "td",
+        { className: "account-meter-cell", dataset: { label: "Studio / API 额度" } },
+        buildCompactMeter("Studio / API", acc.apiMeter, Boolean(acc.budgetError)),
+      ),
+      el(
+        "td",
+        { dataset: { label: "操作" } },
         el(
-          "button",
-          {
-            type: "button",
-            className: "btn btn-sm",
-            onClick: async (e) => {
-              e.target.disabled = true;
-              try {
-                const res = await api(`/api/accounts/${encodeURIComponent(acc.id)}/discover`, { method: "POST" });
-                await loadOverviewAndAccounts();
-                showBanner(`「${acc.name}」同步完成：支持 ${res.servedCount} 个模型，新增 ${res.discoveredCount} 个。`);
-              } catch (err) {
-                showBanner(err.message, "error");
-              } finally {
-                e.target.disabled = false;
-              }
-            },
-          },
-          "同步模型",
-        ),
-        el(
-          "button",
-          {
-            type: "button",
-            className: "btn btn-sm",
-            onClick: () => openAccountTestDialog(acc),
-          },
-          "测试",
-        ),
-        el(
-          "button",
-          {
-            type: "button",
-            className: "btn btn-sm",
-            onClick: () => openPkceDialog(acc.id, acc.name),
-          },
-          "PKCE 续签",
-        ),
-        cooling || bucketCooling
-          ? el(
-              "button",
-              {
-                type: "button",
-                className: "btn btn-sm",
-                onClick: async () => {
-                  try {
-                    await api(`/api/accounts/${encodeURIComponent(acc.id)}/clear-cooldown`, { method: "POST" });
-                    await loadOverviewAndAccounts();
-                    showBanner(`已解除「${acc.name}」的冷却状态。`);
-                  } catch (err) {
-                    showBanner(err.message, "error");
-                  }
-                },
+          "div",
+          { className: "table-actions" },
+          el(
+            "button",
+            {
+              type: "button",
+              className: "btn btn-xs",
+              title: "刷新该账号额度",
+              onClick: async (e) => {
+                e.target.disabled = true;
+                try {
+                  await api(`/api/accounts/${encodeURIComponent(acc.id)}/refresh-budget`, { method: "POST" });
+                  await loadOverviewAndAccounts();
+                  showBanner(`已刷新「${acc.name}」额度。`);
+                } catch (err) {
+                  showBanner(err.message, "error");
+                } finally {
+                  e.target.disabled = false;
+                }
               },
-              "解除冷却",
-            )
-          : null,
-        el(
-          "button",
-          {
-            type: "button",
-            className: "btn btn-sm",
-            onClick: () => openAccountDialog(acc),
-          },
-          "编辑",
-        ),
-        el(
-          "button",
-          {
-            type: "button",
-            className: "btn btn-sm btn-ghost",
-            onClick: async () => {
-              const ok = await confirmAction(
-                `删除账号「${acc.name}」？`,
-                "删除后将从账号池移除该账号及其加密存储的密钥，历史请求统计日志仍会保留。",
-              );
-              if (!ok) return;
-              try {
-                await api(`/api/accounts/${encodeURIComponent(acc.id)}`, { method: "DELETE" });
-                await loadOverviewAndAccounts();
-                showBanner(`已删除账号「${acc.name}」。`);
-              } catch (err) {
-                showBanner(err.message, "error");
-              }
             },
-          },
-          "删除",
+            "刷新",
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "btn btn-xs",
+              title: "同步该账号可用模型",
+              onClick: async (e) => {
+                e.target.disabled = true;
+                try {
+                  const res = await api(`/api/accounts/${encodeURIComponent(acc.id)}/discover`, { method: "POST" });
+                  await loadOverviewAndAccounts();
+                  showBanner(`「${acc.name}」同步完成：支持 ${res.servedCount} 个模型，新增 ${res.discoveredCount} 个。`);
+                } catch (err) {
+                  showBanner(err.message, "error");
+                } finally {
+                  e.target.disabled = false;
+                }
+              },
+            },
+            "同步",
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "btn btn-xs",
+              title: "发起单账号流式连通测试",
+              onClick: () => openAccountTestDialog(acc),
+            },
+            "测试",
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "btn btn-xs",
+              title: "通过 PKCE 重新授权续签",
+              onClick: () => openPkceDialog(acc.id, acc.name),
+            },
+            "续签",
+          ),
+          cooling || bucketCooling
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  className: "btn btn-xs",
+                  onClick: async () => {
+                    try {
+                      await api(`/api/accounts/${encodeURIComponent(acc.id)}/clear-cooldown`, { method: "POST" });
+                      await loadOverviewAndAccounts();
+                      showBanner(`已解除「${acc.name}」的冷却状态。`);
+                    } catch (err) {
+                      showBanner(err.message, "error");
+                    }
+                  },
+                },
+                "解冷",
+              )
+            : null,
+          el(
+            "button",
+            {
+              type: "button",
+              className: "btn btn-xs",
+              onClick: () => openAccountDialog(acc),
+            },
+            "编辑",
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "btn btn-xs btn-ghost",
+              onClick: async () => {
+                const ok = await confirmAction(
+                  `删除账号「${acc.name}」？`,
+                  "删除后将从账号池移除该账号及其加密存储的密钥，历史请求统计日志仍会保留。",
+                );
+                if (!ok) return;
+                try {
+                  await api(`/api/accounts/${encodeURIComponent(acc.id)}`, { method: "DELETE" });
+                  await loadOverviewAndAccounts();
+                  showBanner(`已删除账号「${acc.name}」。`);
+                } catch (err) {
+                  showBanner(err.message, "error");
+                }
+              },
+            },
+            "删除",
+          ),
         ),
       ),
     );
 
-    grid.append(card);
+    tbody.append(tr);
   }
 }
 
@@ -1744,6 +1804,49 @@ function wireEvents() {
   $("pkce-copy-link").addEventListener("click", () => {
     const href = $("pkce-url-input").value;
     if (href) void copyText(href, "已复制 Mistral 授权链接。");
+  });
+
+  // Accounts list search, filter & pagination
+  $("account-search-form").addEventListener("submit", (e) => e.preventDefault());
+  $("account-search-input").addEventListener("input", (e) => {
+    state.accountFilter = e.target.value;
+    state.accountsPage = 1;
+    renderAccounts();
+  });
+  for (const btn of document.querySelectorAll("#account-filter-group .seg-btn")) {
+    btn.addEventListener("click", () => {
+      state.accountStatusFilter = btn.dataset.accountFilter || "all";
+      state.accountsPage = 1;
+      for (const b of document.querySelectorAll("#account-filter-group .seg-btn")) {
+        b.setAttribute("aria-pressed", String(b === btn));
+      }
+      renderAccounts();
+    });
+  }
+  $("accounts-page-size").addEventListener("change", (e) => {
+    const size = Number(e.target.value);
+    if (Number.isFinite(size) && size >= 10) {
+      state.accountsPageSize = size;
+      state.accountsPage = 1;
+      renderAccounts();
+    }
+  });
+  $("accounts-page-first").addEventListener("click", () => {
+    state.accountsPage = 1;
+    renderAccounts();
+  });
+  $("accounts-page-prev").addEventListener("click", () => {
+    state.accountsPage = Math.max(1, state.accountsPage - 1);
+    renderAccounts();
+  });
+  $("accounts-page-next").addEventListener("click", () => {
+    state.accountsPage += 1;
+    renderAccounts();
+  });
+  $("accounts-page-last").addEventListener("click", () => {
+    const filtered = getFilteredAccounts();
+    state.accountsPage = Math.max(1, Math.ceil(filtered.length / Math.max(10, Number(state.accountsPageSize) || 20)));
+    renderAccounts();
   });
 
   // Models tab
