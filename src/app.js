@@ -14,9 +14,19 @@ import { handleOpenAiChatCompletions, handleOpenAiModels } from "./proxy.js";
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PUBLIC_DIR = path.join(ROOT_DIR, "public");
 
+const INDEX_ASSET = { file: path.join(PUBLIC_DIR, "index.html"), type: "text/html; charset=utf-8", html: true };
+
 const STATIC_ASSETS = new Map([
-  ["/", { file: path.join(PUBLIC_DIR, "index.html"), type: "text/html; charset=utf-8", html: true }],
-  ["/index.html", { file: path.join(PUBLIC_DIR, "index.html"), type: "text/html; charset=utf-8", html: true }],
+  ["/", INDEX_ASSET],
+  ["/index.html", INDEX_ASSET],
+  ["/accounts", INDEX_ASSET],
+  ["/accounts/", INDEX_ASSET],
+  ["/models", INDEX_ASSET],
+  ["/models/", INDEX_ASSET],
+  ["/usage", INDEX_ASSET],
+  ["/usage/", INDEX_ASSET],
+  ["/gateway", INDEX_ASSET],
+  ["/gateway/", INDEX_ASSET],
   ["/styles.css", { file: path.join(PUBLIC_DIR, "styles.css"), type: "text/css; charset=utf-8" }],
   ["/app.js", { file: path.join(PUBLIC_DIR, "app.js"), type: "application/javascript; charset=utf-8" }],
   ["/favicon.svg", { file: path.join(ROOT_DIR, "icon.svg"), type: "image/svg+xml" }],
@@ -147,11 +157,11 @@ export function createGatewayApp(config, options = {}) {
 
   // In-memory cache for static Web UI assets (avoids readFileSync per request)
   const staticAssetCache = new Map();
-  const loadStaticAsset = (pathname, asset) => {
-    let cached = staticAssetCache.get(pathname);
+  const loadStaticAsset = (asset) => {
+    let cached = staticAssetCache.get(asset.file);
     if (!cached) {
       cached = readFileSync(asset.file);
-      staticAssetCache.set(pathname, cached);
+      staticAssetCache.set(asset.file, cached);
     }
     return cached;
   };
@@ -259,7 +269,7 @@ export function createGatewayApp(config, options = {}) {
       // --- Static Web Dashboard UI ------------------------------------------
       const asset = STATIC_ASSETS.get(pathname);
       if (asset && (method === "GET" || method === "HEAD")) {
-        const content = loadStaticAsset(pathname, asset);
+        const content = loadStaticAsset(asset);
         const headers = {
           "content-type": asset.type,
           "cache-control": "no-store",

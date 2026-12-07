@@ -72,10 +72,10 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
     assert.equal(pool.getPoolSummary().accounts[0].activeBucket, "api");
   });
 
-  it("exhausts all pool accounts' Vibe buckets before falling back to Studio/API", () => {
+  it("schedules per-account Studio/API fallback accounts alongside Vibe accounts across the pool", () => {
     const { store, pool } = setupPool();
-    const a1 = store.createAccount({ name: "Acc1", apiKey: "key-1", priority: 1 });
-    const a2 = store.createAccount({ name: "Acc2", apiKey: "key-2", priority: 2 });
+    const a1 = store.createAccount({ name: "Acc1-Studio", apiKey: "key-1", priority: 1 });
+    const a2 = store.createAccount({ name: "Acc2-Vibe", apiKey: "key-2", priority: 2 });
 
     store.updateAccountBudget(a1.id, {
       vibe: { percent: 100, used: 300, total: 300, currency: "USD" },
@@ -86,11 +86,24 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
       apiMeter: { percent: 0, used: 0, total: 30, currency: "USD" },
     });
 
+    // In smart mode, higher-priority Acc1 uses its Studio/API bucket immediately instead of idling behind Acc2's Vibe
     const selected = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" });
-    assert.equal(selected.candidates[0].account.id, a2.id);
-    assert.equal(selected.candidates[0].bucket, "vibe");
-    assert.equal(selected.candidates[1].account.id, a1.id);
-    assert.equal(selected.candidates[1].bucket, "api");
+    assert.equal(selected.candidates[0].account.id, a1.id);
+    assert.equal(selected.candidates[0].bucket, "api");
+    assert.equal(selected.candidates[1].account.id, a2.id);
+    assert.equal(selected.candidates[1].bucket, "vibe");
+    assert.equal(selected.candidates[2].account.id, a2.id);
+    assert.equal(selected.candidates[2].bucket, "api");
+
+    // In least_busy mode with equal priority, idle Studio/API account (0% api) is chosen over busy Vibe account
+    store.updateAccount(a1.id, { priority: 10 });
+    store.updateAccount(a2.id, { priority: 10 });
+    store.updateSettings({ routingStrategy: "least_busy", stickySession: false });
+    pool.acquireAccount(a2.id);
+    const leastBusy = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" });
+    assert.equal(leastBusy.candidates[0].account.id, a1.id);
+    assert.equal(leastBusy.candidates[0].bucket, "api");
+    pool.releaseAccount(a2.id);
   });
 
   it("handles live 402 on Vibe bucket by allowing immediate same-account Studio/API fallback", () => {
