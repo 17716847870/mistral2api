@@ -204,7 +204,20 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
     // --- Overview -----------------------------------------------------------
     if (pathname === "/api/overview" && method === "GET") {
       const bypassCache = url.searchParams.get("refresh") === "1";
+      const now = Date.now();
+      const rawTodayStart = Number(url.searchParams.get("todayStartMs"));
+      const fallbackUtcMidnight = Math.floor(now / (24 * 60 * 60 * 1000)) * (24 * 60 * 60 * 1000);
+      const todayStartMs =
+        Number.isFinite(rawTodayStart) &&
+        rawTodayStart >= now - 48 * 60 * 60 * 1000 &&
+        rawTodayStart <= now + 24 * 60 * 60 * 1000
+          ? Math.floor(rawTodayStart)
+          : fallbackUtcMidnight;
+      const todayBucketKey = Math.floor(todayStartMs / (60 * 60 * 1000)) * (60 * 60 * 1000);
       const poolSummary = pool.getPoolSummary();
+      const usageToday = cachedOrCompute(`overview:usageToday:${todayBucketKey}`, bypassCache, () =>
+        store.getUsageTotals({ sinceMs: todayStartMs }),
+      );
       const usage24h = cachedOrCompute("overview:usage24h", bypassCache, () =>
         store.getUsageTotals({ sinceMs: rangeToSinceMs("24h") }),
       );
@@ -219,6 +232,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
         version: APP_VERSION,
         uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
         pool: poolSummary,
+        usageToday: usageToday.totals,
         usage24h: usage24h.totals,
         usage7d: usage7d.totals,
         settings: store.getSettings(),

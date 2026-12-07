@@ -133,21 +133,172 @@ function formatCountdown(untilMs) {
 }
 
 function announce(message) {
+  if (typeof document.ariaNotify === "function") {
+    try {
+      document.ariaNotify(message);
+      return;
+    } catch {
+      // Fallback to live region below
+    }
+  }
   const live = $("live-status");
-  if (live) live.textContent = message;
+  if (live) {
+    live.textContent = "";
+    window.requestAnimationFrame(() => {
+      live.textContent = message;
+    });
+  }
+}
+
+const SUPPORTS_POPOVER = Object.hasOwn(HTMLElement.prototype, "popover");
+const MAX_VISIBLE_TOASTS = 5;
+const activeToasts = [];
+
+function ensureToastRegionOpen(region) {
+  if (!region) return;
+  if (SUPPORTS_POPOVER) {
+    if (!region.hasAttribute("popover")) region.setAttribute("popover", "manual");
+    try {
+      if (region.matches(":popover-open")) region.hidePopover();
+      region.showPopover();
+    } catch {
+      region.classList.add("is-open");
+    }
+  } else {
+    region.classList.add("is-open");
+  }
+}
+
+function closeToastRegionIfEmpty(region) {
+  if (!region || activeToasts.length > 0) return;
+  if (SUPPORTS_POPOVER) {
+    try {
+      if (region.matches(":popover-open")) region.hidePopover();
+    } catch {
+      // Already closed
+    }
+  }
+  region.classList.remove("is-open");
+}
+
+function dismissToast(entry, { restoreFocus = false } = {}) {
+  if (!entry || entry.closed) return;
+  entry.closed = true;
+  if (entry.timer !== null) {
+    window.clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  const idx = activeToasts.indexOf(entry);
+  if (idx !== -1) activeToasts.splice(idx, 1);
+
+  const hadFocus = entry.node.contains(document.activeElement);
+  const region = $("toast-region");
+  const removeNode = () => {
+    entry.node.remove();
+    closeToastRegionIfEmpty(region);
+    if (restoreFocus && hadFocus) {
+      const next = activeToasts[Math.min(idx, activeToasts.length - 1)];
+      if (next?.closeBtn) {
+        next.closeBtn.focus();
+      } else if (entry.triggerEl && document.contains(entry.triggerEl) && typeof entry.triggerEl.focus === "function") {
+        entry.triggerEl.focus();
+      }
+    }
+  };
+
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    removeNode();
+  } else {
+    entry.node.classList.add("is-leaving");
+    window.setTimeout(removeNode, 190);
+  }
+}
+
+function showToast(text, kind = "success", { durationMs } = {}) {
+  const region = $("toast-region");
+  if (!region) return;
+  const safeKind = kind === "error" || kind === "info" ? kind : "success";
+  const timeoutMs = Number.isFinite(durationMs) ? durationMs : safeKind === "error" ? 6_000 : 3_800;
+  const iconGlyph = safeKind === "error" ? "!" : safeKind === "info" ? "i" : "✓";
+
+  while (activeToasts.length >= MAX_VISIBLE_TOASTS) {
+    dismissToast(activeToasts[0]);
+  }
+
+  const triggerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const entry = {
+    node: null,
+    closeBtn: null,
+    triggerEl,
+    timer: null,
+    paused: false,
+    closed: false,
+  };
+
+  const scheduleDismiss = () => {
+    if (entry.closed || entry.paused || timeoutMs <= 0) return;
+    if (entry.timer !== null) window.clearTimeout(entry.timer);
+    entry.timer = window.setTimeout(() => {
+      if (entry.node?.contains(document.activeElement)) {
+        entry.paused = true;
+        return;
+      }
+      dismissToast(entry);
+    }, timeoutMs);
+  };
+
+  const pauseDismiss = () => {
+    entry.paused = true;
+    if (entry.timer !== null) {
+      window.clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+  };
+
+  const resumeDismiss = (e) => {
+    const nextFocus = e?.type === "focusout" ? e.relatedTarget : document.activeElement;
+    if (nextFocus && entry.node?.contains(nextFocus)) return;
+    entry.paused = false;
+    scheduleDismiss();
+  };
+
+  const closeBtn = el(
+    "button",
+    {
+      type: "button",
+      className: "toast-close",
+      "aria-label": "关闭通知",
+      onClick: () => dismissToast(entry, { restoreFocus: true }),
+    },
+    "×",
+  );
+
+  const toastNode = el(
+    "div",
+    {
+      className: `toast ${safeKind}`,
+      role: safeKind === "error" ? "alert" : "status",
+      onMouseEnter: pauseDismiss,
+      onMouseLeave: resumeDismiss,
+      onFocusIn: pauseDismiss,
+      onFocusOut: resumeDismiss,
+    },
+    el("span", { className: "toast-icon", "aria-hidden": "true" }, iconGlyph),
+    el("span", { className: "toast-message" }, text),
+    closeBtn,
+  );
+
+  entry.node = toastNode;
+  entry.closeBtn = closeBtn;
+  activeToasts.push(entry);
+  region.append(toastNode);
+  ensureToastRegionOpen(region);
+  announce(text);
+  scheduleDismiss();
 }
 
 function showBanner(text, kind = "success") {
-  const banner = $("banner");
-  const label = $("banner-text");
-  banner.className = `banner ${kind}`;
-  label.textContent = text;
-  banner.hidden = false;
-  announce(text);
-}
-
-function hideBanner() {
-  $("banner").hidden = true;
+  showToast(text, kind);
 }
 
 /* --- API Helper ---------------------------------------------------------- */
@@ -308,19 +459,49 @@ function refreshActiveTab() {
   if (state.activeTab === "usage") void loadUsage({ silent: true, background: true });
 }
 
-function switchTab(tab) {
-  state.activeTab = tab;
-  for (const btn of document.querySelectorAll(".tab-btn")) {
-    const active = btn.dataset.tab === tab;
-    btn.setAttribute("aria-selected", String(active));
+const PAGE_META = Object.freeze({
+  accounts: { path: "/accounts", title: "账号池 · Mistral Vibe Gateway" },
+  models: { path: "/models", title: "模型目录 · Mistral Vibe Gateway" },
+  usage: { path: "/usage", title: "用量与成本 · Mistral Vibe Gateway" },
+  gateway: { path: "/gateway", title: "网关与设置 · Mistral Vibe Gateway" },
+});
+
+function pageFromPath(pathname) {
+  const norm = String(pathname || "/").replace(/\/+$/, "") || "/";
+  if (norm === "/models") return "models";
+  if (norm === "/usage") return "usage";
+  if (norm === "/gateway") return "gateway";
+  return "accounts";
+}
+
+function switchTab(tab, { historyMode = "push" } = {}) {
+  const page = Object.hasOwn(PAGE_META, tab) ? tab : "accounts";
+  const changed = state.activeTab !== page;
+  state.activeTab = page;
+
+  const meta = PAGE_META[page];
+  document.title = meta.title;
+  if (historyMode === "push" && window.location.pathname !== meta.path) {
+    window.history.pushState({ page }, "", meta.path);
+  } else if (historyMode === "replace" && window.location.pathname !== meta.path) {
+    window.history.replaceState({ page }, "", meta.path);
   }
-  for (const name of ["accounts", "models", "usage", "gateway"]) {
-    $(`panel-${name}`).hidden = name !== tab;
+
+  for (const link of document.querySelectorAll(".nav-link")) {
+    const active = link.dataset.page === page;
+    if (active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
   }
-  if (tab === "accounts") void loadOverviewAndAccounts();
-  if (tab === "models") void loadModels();
-  if (tab === "usage") void loadUsage();
-  if (tab === "gateway") void loadGatewayTab();
+  for (const name of Object.keys(PAGE_META)) {
+    $(`panel-${name}`).hidden = name !== page;
+  }
+  if (changed) window.scrollTo({ top: 0, behavior: "instant" });
+
+  if (page === "accounts") void loadOverviewAndAccounts();
+  else if (!state.overview) void loadOverviewAndAccounts({ silent: true });
+  if (page === "models") void loadModels();
+  if (page === "usage") void loadUsage();
+  if (page === "gateway") void loadGatewayTab();
 }
 
 /* --- Rendering: Overview & Accounts -------------------------------------- */
@@ -379,11 +560,26 @@ function renderOverview() {
   const grid = $("overview-stats");
   clearNode(grid);
 
-  const aggVibe = data.pool.aggregatedBudget?.vibe;
-  const aggCur = data.pool.aggregatedBudget?.currency || "USD";
+  const agg = data.pool.aggregatedBudget || {};
+  const aggVibe = agg.vibe;
+  const aggApi = agg.apiMeter;
+  const aggCombined =
+    agg.combined ||
+    (aggVibe && aggApi
+      ? {
+          used: aggVibe.used + aggApi.used,
+          total: aggVibe.total + aggApi.total,
+          percent: ((aggVibe.used + aggApi.used) / (aggVibe.total + aggApi.total)) * 100,
+        }
+      : aggVibe || aggApi || null);
+  const aggCur = agg.currency || "USD";
+  const uToday = data.usageToday || data.usage24h;
   const u24 = data.usage24h;
-  const u7 = data.usage7d;
   const hit24 = formatPercent(u24.cacheHitRate);
+
+  const budgetParts = [];
+  if (aggVibe) budgetParts.push(`Vibe ${formatMoney(aggVibe.used, aggCur)}/${formatMoney(aggVibe.total, aggCur)}`);
+  if (aggApi) budgetParts.push(`Studio ${formatMoney(aggApi.used, aggCur)}/${formatMoney(aggApi.total, aggCur)}`);
 
   grid.append(
     el(
@@ -396,27 +592,32 @@ function renderOverview() {
     el(
       "div",
       { className: "stat-tile" },
-      el("span", { className: "stat-label" }, "聚合 Vibe Code 额度"),
-      el("span", { className: "stat-value" }, aggVibe ? `${aggVibe.percent.toFixed(1)}%` : "—"),
+      el("span", { className: "stat-label" }, "聚合总额度（Vibe + Studio）"),
+      el("span", { className: "stat-value" }, aggCombined ? `${aggCombined.percent.toFixed(1)}%` : "—"),
       el(
         "span",
         { className: "hint" },
-        aggVibe ? `${formatMoney(aggVibe.used, aggCur)} / ${formatMoney(aggVibe.total, aggCur)}` : "点击刷新额度读取",
+        aggCombined ? `${formatMoney(aggCombined.used, aggCur)} / ${formatMoney(aggCombined.total, aggCur)}` : "点击刷新额度读取",
       ),
+      budgetParts.length > 0 ? el("span", { className: "stat-breakdown" }, budgetParts.join(" · ")) : null,
     ),
     el(
       "div",
       { className: "stat-tile" },
       el("span", { className: "stat-label" }, "24 小时流量"),
       el("span", { className: "stat-value" }, formatTokens(u24.totalTokens)),
-      el("span", { className: "hint" }, `${u24.requests} 次请求 · 缓存命中 ${hit24}`),
+      el("span", { className: "hint" }, `${u24.requests.toLocaleString("zh-CN")} 次请求 · 缓存命中 ${hit24}`),
     ),
     el(
       "div",
       { className: "stat-tile" },
-      el("span", { className: "stat-label" }, "近 7 天估算花费"),
-      el("span", { className: "stat-value" }, `≈${formatCost(u7.costUsd)}`),
-      el("span", { className: "hint" }, `${u7.requests} 次请求 · 均耗 ${u7.avgLatencyMs}ms`),
+      el("span", { className: "stat-label" }, "今日消耗"),
+      el("span", { className: "stat-value" }, formatCost(uToday.costUsd)),
+      el(
+        "span",
+        { className: "hint" },
+        `${formatTokens(uToday.totalTokens)} Token · ${uToday.requests.toLocaleString("zh-CN")} 次请求 · 均耗 ${uToday.avgLatencyMs}ms`,
+      ),
     ),
   );
 }
@@ -751,7 +952,9 @@ async function loadOverviewAndAccounts({ silent = false } = {}) {
   if (accountLoadPromise) return accountLoadPromise;
   accountLoadPromise = (async () => {
     try {
-      const data = await api("/api/overview");
+      const todayStart = new Date();
+      todayStart.setHours(0, 0, 0, 0);
+      const data = await api(`/api/overview?todayStartMs=${todayStart.getTime()}`);
       state.overview = data;
       state.accounts = data.pool.accounts || [];
       state.settings = data.settings;
@@ -1585,8 +1788,6 @@ function wireEvents() {
   installDialogFallbacks();
   installSecretToggles();
 
-  $("banner-close").addEventListener("click", hideBanner);
-
   // Login form
   $("login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -1607,7 +1808,7 @@ function wireEvents() {
       await api("/api/auth/login", { method: "POST", body: JSON.stringify({ token }) });
       input.value = "";
       enterAppView();
-      switchTab("accounts");
+      switchTab(pageFromPath(window.location.pathname), { historyMode: "replace" });
     } catch (err) {
       input.setAttribute("aria-invalid", "true");
       errNode.textContent = err.message;
@@ -1627,10 +1828,18 @@ function wireEvents() {
     enterLoginView();
   });
 
-  // Tabs
-  for (const btn of document.querySelectorAll(".tab-btn")) {
-    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  // Multi-page URL navigation (/accounts, /models, /usage, /gateway)
+  for (const link of document.querySelectorAll(".nav-link")) {
+    link.addEventListener("click", (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+      e.preventDefault();
+      switchTab(link.dataset.page, { historyMode: "push" });
+    });
   }
+  window.addEventListener("popstate", () => {
+    if (!state.authenticated) return;
+    switchTab(pageFromPath(window.location.pathname), { historyMode: "none" });
+  });
 
   // Accounts actions
   $("btn-manual-add").addEventListener("click", () => openAccountDialog(null));
@@ -1979,7 +2188,7 @@ async function boot() {
     const status = await api("/api/auth/status");
     if (status.authenticated) {
       enterAppView();
-      switchTab("accounts");
+      switchTab(pageFromPath(window.location.pathname), { historyMode: "replace" });
     } else {
       enterLoginView();
     }

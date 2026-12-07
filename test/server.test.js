@@ -222,11 +222,15 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
     assert.equal(health.ok, true);
     assert.equal(health.pool.total, 0);
 
-    const htmlRes = await fetch(`${appBase}/`);
-    assert.equal(htmlRes.status, 200);
-    assert.match(htmlRes.headers.get("content-security-policy") || "", /script-src 'self'/);
-    const html = await htmlRes.text();
-    assert.ok(html.includes("Mistral Vibe Gateway"));
+    for (const routePath of ["/", "/accounts", "/accounts/", "/models", "/usage", "/gateway"]) {
+      const htmlRes = await fetch(`${appBase}${routePath}`);
+      assert.equal(htmlRes.status, 200, `expected 200 for ${routePath}`);
+      assert.match(htmlRes.headers.get("content-security-policy") || "", /script-src 'self'/);
+      const html = await htmlRes.text();
+      assert.ok(html.includes("Mistral Vibe Gateway"));
+      assert.ok(html.includes('id="toast-region"'));
+      assert.ok(html.includes('href="/accounts"') && html.includes('href="/models"') && html.includes('href="/usage"') && html.includes('href="/gateway"'));
+    }
   });
 
   it("enforces admin auth, supports cookie login, PKCE account binding, and failover proxy calls", async () => {
@@ -352,11 +356,18 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
     const chatJson = await chatRes.json();
     assert.equal(chatJson.choices[0].message.reasoning_content, "brief thought");
     assert.equal(chatJson.choices[0].message.content, "Hello from non-stream!");
-    // The overview must carry the 429 cooldown deadline so the dashboard can count it down live.
+    // The overview must carry the 429 cooldown deadline and combined Vibe+Studio aggregated budget.
     const overviewAfter429 = await fetch(`${appBase}/api/overview`, { headers: { cookie } }).then((r) => r.json());
     const cooledAccount = overviewAfter429.pool.accounts.find((account) => account.id === acc1.id);
     assert.equal(cooledAccount.cooldownReason, "429 RATE_LIMIT");
     assert.ok(cooledAccount.effectiveCooldownUntil > Date.now());
+    const aggBudget = overviewAfter429.pool.aggregatedBudget;
+    assert.ok(aggBudget.vibe && aggBudget.apiMeter && aggBudget.combined);
+    assert.ok(Math.abs(aggBudget.combined.total - (aggBudget.vibe.total + aggBudget.apiMeter.total)) < 1e-6);
+    assert.ok(Math.abs(aggBudget.combined.used - (aggBudget.vibe.used + aggBudget.apiMeter.used)) < 1e-6);
+    assert.ok(
+      Math.abs(aggBudget.combined.percent - (aggBudget.combined.used / aggBudget.combined.total) * 100) < 1e-6,
+    );
 
     // 8. Streaming SSE chat completion (should hit Backup-2 directly via session stickiness & cooled-down acc1)
     const streamRes = await fetch(`${appBase}/v1/chat/completions`, {
@@ -415,6 +426,24 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
     assert.equal(sessCost.requests, 2);
     assert.ok(Math.abs(sessCost.cacheHitRate - 1600 / 3000) < 1e-9);
     assert.deepEqual(sessCost.models, ["deepseek-v4-1-flash-1017"]);
+
+    // 9b. Verify /api/overview usageToday respects caller-supplied todayStartMs boundary
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const overviewToday = await fetch(
+      `${appBase}/api/overview?todayStartMs=${todayStart.getTime()}&refresh=1`,
+      { headers: { cookie } },
+    ).then((r) => r.json());
+    assert.equal(overviewToday.usageToday.requests, 2);
+    assert.equal(overviewToday.usageToday.totalTokens, 4500);
+    assert.ok(overviewToday.usageToday.costUsd > 0);
+
+    const overviewFutureWindow = await fetch(
+      `${appBase}/api/overview?todayStartMs=${Date.now() + 2 * 60 * 60 * 1000}&refresh=1`,
+      { headers: { cookie } },
+    ).then((r) => r.json());
+    assert.equal(overviewFutureWindow.usageToday.requests, 0);
+    assert.equal(overviewFutureWindow.usageToday.totalTokens, 0);
 
     // 10. Simulate live 402 on Vibe Code -> automatic fallback to Studio/API bucket (no metadata.call_source)
     mockState.exhaustVibe = true;

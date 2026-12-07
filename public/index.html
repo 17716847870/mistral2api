@@ -6,10 +6,11 @@
   <meta name="color-scheme" content="light dark">
   <title>Mistral Vibe Gateway</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/styles.css?v=8">
+  <link rel="stylesheet" href="/styles.css?v=9">
 </head>
 <body>
   <div id="live-status" class="visually-hidden" role="status" aria-live="polite"></div>
+  <div id="toast-region" class="toast-region" role="region" aria-label="系统通知"></div>
 
   <!-- Login Gate -->
   <main id="login-view" class="login-shell" hidden>
@@ -71,11 +72,11 @@
           </div>
         </div>
 
-        <nav class="tab-nav" aria-label="控制台导航" role="tablist">
-          <button type="button" role="tab" class="tab-btn" id="tab-btn-accounts" data-tab="accounts" aria-selected="true" aria-controls="panel-accounts">账号池</button>
-          <button type="button" role="tab" class="tab-btn" id="tab-btn-models" data-tab="models" aria-selected="false" aria-controls="panel-models">模型目录</button>
-          <button type="button" role="tab" class="tab-btn" id="tab-btn-usage" data-tab="usage" aria-selected="false" aria-controls="panel-usage">用量与成本</button>
-          <button type="button" role="tab" class="tab-btn" id="tab-btn-gateway" data-tab="gateway" aria-selected="false" aria-controls="panel-gateway">网关与设置</button>
+        <nav class="site-nav" aria-label="控制台主导航">
+          <a href="/accounts" class="nav-link" id="nav-link-accounts" data-page="accounts" aria-current="page">账号池</a>
+          <a href="/models" class="nav-link" id="nav-link-models" data-page="models">模型目录</a>
+          <a href="/usage" class="nav-link" id="nav-link-usage" data-page="usage">用量与成本</a>
+          <a href="/gateway" class="nav-link" id="nav-link-gateway" data-page="gateway">网关与设置</a>
         </nav>
 
         <div class="topbar-actions">
@@ -85,13 +86,8 @@
     </header>
 
     <main class="container">
-      <div id="banner" class="banner" hidden role="status">
-        <span id="banner-text"></span>
-        <button type="button" id="banner-close" class="btn btn-ghost btn-sm" aria-label="关闭提示">关闭</button>
-      </div>
-
-      <!-- TAB 1: Accounts & Pool -->
-      <section id="panel-accounts" role="tabpanel" aria-labelledby="tab-btn-accounts" class="stack-lg">
+      <!-- PAGE 1: Accounts & Pool (/accounts) -->
+      <section id="panel-accounts" data-page="accounts" aria-label="账号池" class="stack-lg">
         <div class="stat-grid" id="overview-stats"></div>
 
         <div class="section-header">
@@ -178,8 +174,8 @@
         </div>
       </section>
 
-      <!-- TAB 2: Models Catalogue -->
-      <section id="panel-models" role="tabpanel" aria-labelledby="tab-btn-models" class="stack-lg" hidden>
+      <!-- PAGE 2: Models Catalogue (/models) -->
+      <section id="panel-models" data-page="models" aria-label="模型目录" class="stack-lg" hidden>
         <div class="section-header">
           <div>
             <h2>模型目录与单价</h2>
@@ -224,8 +220,8 @@
         </div>
       </section>
 
-      <!-- TAB 3: Usage & Cost -->
-      <section id="panel-usage" role="tabpanel" aria-labelledby="tab-btn-usage" class="stack-lg" hidden>
+      <!-- PAGE 3: Usage & Cost (/usage) -->
+      <section id="panel-usage" data-page="usage" aria-label="用量与成本" class="stack-lg" hidden>
         <div class="section-header">
           <div>
             <h2>用量与成本统计</h2>
@@ -363,8 +359,8 @@
         </div>
       </section>
 
-      <!-- TAB 4: Gateway API Keys & Settings -->
-      <section id="panel-gateway" role="tabpanel" aria-labelledby="tab-btn-gateway" class="stack-lg" hidden>
+      <!-- PAGE 4: Gateway API Keys & Settings (/gateway) -->
+      <section id="panel-gateway" data-page="gateway" aria-label="网关与设置" class="stack-lg" hidden>
         <div class="card stack-md">
           <div class="section-header compact-header">
             <div>
@@ -796,6 +792,6 @@
     </form>
   </dialog>
 
-  <script type="module" src="/app.js?v=13"></script>
+  <script type="module" src="/app.js?v=14"></script>
 </body>
 </html>

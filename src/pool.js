@@ -916,6 +916,9 @@ export class AccountPool {
       }
     }
 
+    const combinedUsed = vibeUsed + apiUsed;
+    const combinedTotal = vibeTotal + apiTotal;
+
     return {
       accounts,
       counts: {
@@ -929,6 +932,10 @@ export class AccountPool {
         currency,
         vibe: vibeTotal > 0 ? { used: vibeUsed, total: vibeTotal, percent: (vibeUsed / vibeTotal) * 100 } : null,
         apiMeter: apiTotal > 0 ? { used: apiUsed, total: apiTotal, percent: (apiUsed / apiTotal) * 100 } : null,
+        combined:
+          combinedTotal > 0
+            ? { used: combinedUsed, total: combinedTotal, percent: (combinedUsed / combinedTotal) * 100 }
+            : null,
       },
     };
   }
