@@ -71,8 +71,8 @@ Vibe 账号 A   Vibe 账号 B ...
 ### 方式一：Docker Compose（推荐）
 
 ```sh
-git clone https://github.com/fengrunning/mistral-vibe-gateway.git
-cd mistral-vibe-gateway
+git clone https://github.com/fengrunning/mistral2api.git
+cd mistral2api
 cp .env.example .env
 ```
 

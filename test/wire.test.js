@@ -65,6 +65,53 @@ describe("Mistral wire translation & cache safety", () => {
     assert.equal(wire[5].content, "What do you see?");
   });
 
+  it("preserves all 30 structured tool results without dropping middle history", () => {
+    const messages = [
+      { role: "system", content: "You are a tool-using agent." },
+      { role: "user", content: "Run 30 steps and keep every marker." },
+    ];
+    const markers = [];
+
+    for (let index = 0; index < 30; index += 1) {
+      const id = `call_${index}`;
+      const marker = `TOOL_MIDDLE_${index}_${"x".repeat(240)}_END`;
+      markers.push(marker);
+      messages.push({
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          {
+            id,
+            type: "function",
+            function: { name: "step", arguments: JSON.stringify({ index }) },
+          },
+        ],
+      });
+
+      const content =
+        index % 4 === 0
+          ? [{ type: "input_text", text: marker }]
+          : index % 4 === 1
+            ? [{ type: "tool_result", content: [{ type: "output_text", text: marker }] }]
+            : index % 4 === 2
+              ? { type: "tool_result", content: [{ type: "text", text: marker }] }
+              : [{ type: "json", json: { marker } }];
+      messages.push({ role: "tool", tool_call_id: id, content });
+    }
+
+    const wire = toMistralMessages(messages);
+    const toolMessages = wire.filter((message) => message.role === "tool");
+    assert.equal(toolMessages.length, 30);
+
+    for (let index = 0; index < markers.length; index += 1) {
+      assert.ok(toolMessages[index].content.includes(markers[index]));
+      assert.ok(toolMessages[index].content.length >= markers[index].length);
+    }
+
+    const serialized = JSON.stringify(wire);
+    for (const marker of markers) assert.ok(serialized.includes(marker));
+  });
+
   it("produces distinct 9-char tool ids even for shared prefixes", () => {
     const a = shortToolId("chatcmpltool-0001", 0);
     const b = shortToolId("chatcmpltool-0002", 0);

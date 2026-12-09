@@ -554,7 +554,10 @@ function renderOverview() {
     chip.textContent = `${counts.healthy}/${counts.enabled} 账号健康`;
   } else {
     chip.className = "chip chip-danger";
-    chip.textContent = `${counts.coolingDown} 冷却中`;
+    const parts = [];
+    if (counts.coolingDown > 0) parts.push(`${counts.coolingDown} 冷却中`);
+    if (counts.quotaExhausted > 0) parts.push(`${counts.quotaExhausted} 额度耗尽`);
+    chip.textContent = parts.join(" · ") || "暂无可用账号";
   }
 
   const grid = $("overview-stats");
@@ -720,7 +723,13 @@ function renderAccounts() {
             },
             `冷却中 · ${formatCountdown(acc.effectiveCooldownUntil)}`,
           )
-        : el("span", { className: "chip chip-success" }, "健康");
+        : acc.activeBucket === "exhausted"
+          ? el(
+              "span",
+              { className: "chip chip-danger", title: "Vibe Code 与 Studio/API 额度均已耗尽，不再参与调度" },
+              "额度耗尽",
+            )
+          : el("span", { className: "chip chip-success" }, "健康");
 
     const bucketChip =
       !acc.enabled || cooling
@@ -1987,7 +1996,7 @@ function wireEvents() {
     try {
       await api("/api/accounts/refresh-all-budgets", { method: "POST" });
       await loadOverviewAndAccounts();
-      showBanner("已刷新全部启用账号的额度信息。");
+      showBanner("已刷新普通账号及已到 6 小时探测时间的耗尽账号。");
     } catch (err) {
       showBanner(err.message, "error");
     } finally {
