@@ -682,6 +682,11 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
       const addr = server.address();
       const resp = await upstreamFetch(`http://127.0.0.1:${addr.port}/`, { localAddress: "127.0.0.1" });
       assert.equal(await resp.text(), "127.0.0.1");
+      // Binding an unassigned non-local IP must fail strictly rather than silently falling back
+      await assert.rejects(
+        () => upstreamFetch(`http://127.0.0.1:${addr.port}/`, { localAddress: "192.0.2.1" }),
+        (err) => err?.cause?.code === "EADDRNOTAVAIL" || err?.code === "EADDRNOTAVAIL",
+      );
     } finally {
       await closeHttpClient();
       server.close();
