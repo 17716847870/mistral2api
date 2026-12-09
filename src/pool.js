@@ -421,6 +421,20 @@ export class AccountPool {
     return pct >= 99.9;
   }
 
+  #isMeterPastReset(meter, now) {
+    if (!meter || typeof meter.resetAt !== "string") return false;
+    const resetMs = Date.parse(meter.resetAt);
+    return Number.isFinite(resetMs) && resetMs <= now;
+  }
+
+  #shouldSkipBudgetRefresh(acc, now = Date.now()) {
+    if (!this.#isBucketSnapshotExhausted(acc, "vibe")) return false;
+    if (!this.#isBucketSnapshotExhausted(acc, "api")) return false;
+    if (this.#isMeterPastReset(acc.vibe, now)) return false;
+    if (this.#isMeterPastReset(acc.apiMeter, now)) return false;
+    return true;
+  }
+
   #bucketOrderFor(settings) {
     if (settings.budgetFallbackMode === "vibe_only") return ["vibe"];
     if (settings.budgetFallbackMode === "api_only") return ["api"];
@@ -816,15 +830,34 @@ export class AccountPool {
     return updated;
   }
 
-  async refreshAllBudgets() {
+  async refreshAllBudgets({ includeExhausted = false } = {}) {
+    const now = Date.now();
     const accounts = this.store.listAccounts().filter((a) => a.enabled);
-    const results = await Promise.allSettled(accounts.map((a) => this.refreshAccountBudget(a.id)));
-    return results.map((res, i) => ({
-      accountId: accounts[i].id,
+    const toRefresh = [];
+    const skipped = [];
+    for (const acc of accounts) {
+      if (!includeExhausted && this.#shouldSkipBudgetRefresh(acc, now)) {
+        skipped.push({
+          accountId: acc.id,
+          ok: true,
+          skipped: true,
+          reason: "both_budgets_exhausted",
+          account: acc,
+        });
+      } else {
+        toRefresh.push(acc);
+      }
+    }
+
+    const settled = await Promise.allSettled(toRefresh.map((a) => this.refreshAccountBudget(a.id)));
+    const refreshed = settled.map((res, i) => ({
+      accountId: toRefresh[i].id,
       ok: res.status === "fulfilled",
+      skipped: false,
       account: res.status === "fulfilled" ? res.value : undefined,
       error: res.status === "rejected" ? String(res.reason?.message ?? res.reason) : undefined,
     }));
+    return [...refreshed, ...skipped];
   }
 
   /**

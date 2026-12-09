@@ -1985,9 +1985,21 @@ function wireEvents() {
   $("btn-refresh-budgets").addEventListener("click", async (e) => {
     e.target.disabled = true;
     try {
-      await api("/api/accounts/refresh-all-budgets", { method: "POST" });
+      const res = await api("/api/accounts/refresh-all-budgets", { method: "POST" });
       await loadOverviewAndAccounts();
-      showBanner("已刷新全部启用账号的额度信息。");
+      const refreshed = Number(res?.refreshedCount);
+      const skipped = Number(res?.skippedCount);
+      if (Number.isFinite(refreshed) && Number.isFinite(skipped) && skipped > 0) {
+        showBanner(
+          refreshed > 0
+            ? `已刷新 ${refreshed} 个可用账号的额度，跳过 ${skipped} 个双额度已耗尽账号。`
+            : `全部 ${skipped} 个启用账号的双额度均已耗尽，已跳过刷新。`,
+        );
+      } else if (Number.isFinite(refreshed)) {
+        showBanner(`已刷新 ${refreshed} 个启用账号的额度信息。`);
+      } else {
+        showBanner("已刷新全部启用账号的额度信息。");
+      }
     } catch (err) {
       showBanner(err.message, "error");
     } finally {

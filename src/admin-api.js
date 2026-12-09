@@ -384,7 +384,9 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
 
     if (pathname === "/api/accounts/refresh-all-budgets" && method === "POST") {
       const results = await pool.refreshAllBudgets();
-      sendJson(res, 200, { ok: true, results, pool: pool.getPoolSummary() });
+      const skippedCount = results.filter((r) => r.skipped).length;
+      const refreshedCount = results.length - skippedCount;
+      sendJson(res, 200, { ok: true, refreshedCount, skippedCount, results, pool: pool.getPoolSummary() });
       return;
     }
 

@@ -474,4 +474,70 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
     assert.equal(secondPage.hasPrev, true);
     assert.equal(secondPage.hasNext, false);
   });
+
+  it("skips dual-exhausted accounts during refreshAllBudgets unless past reset or PAYG", async () => {
+    const { store, pool } = setupPool();
+    const futureReset = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    const pastReset = new Date(Date.now() - 60_000).toISOString();
+
+    const bothExhausted = store.createAccount({ name: "BothExhausted", apiKey: "k-both" });
+    const vibeOnlyExhausted = store.createAccount({ name: "VibeOnlyExhausted", apiKey: "k-vibe" });
+    const activeNormal = store.createAccount({ name: "ActiveNormal", apiKey: "k-active" });
+    const paygExhausted = store.createAccount({ name: "PaygExhausted", apiKey: "k-payg" });
+    const pastResetExhausted = store.createAccount({ name: "PastResetExhausted", apiKey: "k-reset" });
+    const neverFetched = store.createAccount({ name: "NeverFetched", apiKey: "k-new" });
+    const disabledAcc = store.createAccount({ name: "DisabledAcc", apiKey: "k-disabled", enabled: false });
+
+    store.updateAccountBudget(bothExhausted.id, {
+      at: Date.now(),
+      vibe: { percent: 100, used: 300, total: 300, currency: "USD", resetAt: futureReset },
+      apiMeter: { percent: 100, used: 30, total: 30, currency: "USD", resetAt: futureReset },
+    });
+    store.updateAccountBudget(vibeOnlyExhausted.id, {
+      at: Date.now(),
+      vibe: { percent: 100, used: 300, total: 300, currency: "USD", resetAt: futureReset },
+      apiMeter: { percent: 25, used: 7.5, total: 30, currency: "USD", resetAt: futureReset },
+    });
+    store.updateAccountBudget(activeNormal.id, {
+      at: Date.now(),
+      vibe: { percent: 40, used: 120, total: 300, currency: "USD", resetAt: futureReset },
+      apiMeter: { percent: 0, used: 0, total: 30, currency: "USD", resetAt: futureReset },
+    });
+    store.updateAccountBudget(paygExhausted.id, {
+      at: Date.now(),
+      payg: true,
+      vibe: { percent: 100, used: 300, total: 300, currency: "USD", resetAt: futureReset },
+      apiMeter: { percent: 100, used: 30, total: 30, currency: "USD", resetAt: futureReset },
+    });
+    store.updateAccountBudget(pastResetExhausted.id, {
+      at: Date.now(),
+      vibe: { percent: 100, used: 300, total: 300, currency: "USD", resetAt: pastReset },
+      apiMeter: { percent: 100, used: 30, total: 30, currency: "USD", resetAt: futureReset },
+    });
+
+    const refreshedIds = [];
+    pool.refreshAccountBudget = async (id) => {
+      refreshedIds.push(id);
+      return store.getAccount(id);
+    };
+
+    const results = await pool.refreshAllBudgets();
+    assert.equal(refreshedIds.includes(bothExhausted.id), false);
+    assert.equal(refreshedIds.includes(disabledAcc.id), false);
+    assert.deepEqual(
+      new Set(refreshedIds),
+      new Set([vibeOnlyExhausted.id, activeNormal.id, paygExhausted.id, pastResetExhausted.id, neverFetched.id]),
+    );
+
+    const skippedRow = results.find((r) => r.accountId === bothExhausted.id);
+    assert.equal(skippedRow?.ok, true);
+    assert.equal(skippedRow?.skipped, true);
+    assert.equal(skippedRow?.reason, "both_budgets_exhausted");
+    assert.equal(results.filter((r) => !r.skipped).length, 5);
+
+    // Explicit includeExhausted override still refreshes dual-exhausted accounts
+    refreshedIds.length = 0;
+    await pool.refreshAllBudgets({ includeExhausted: true });
+    assert.equal(refreshedIds.includes(bothExhausted.id), true);
+  });
 });
