@@ -648,7 +648,8 @@ function getFilteredAccounts() {
       String(acc.name || "").toLowerCase().includes(query) ||
       String(acc.apiKeyHint || "").toLowerCase().includes(query) ||
       String(acc.studioKeyHint || "").toLowerCase().includes(query) ||
-      String(acc.plan || "").toLowerCase().includes(query)
+      String(acc.plan || "").toLowerCase().includes(query) ||
+      String(acc.outboundIp || "").toLowerCase().includes(query)
     );
   });
 }
@@ -808,6 +809,7 @@ function renderAccounts() {
             { className: "account-submeta" },
             el("span", { className: "mono" }, `Key: ${acc.apiKeyHint || "—"}`),
             acc.hasStudioKey ? el("span", { className: "mono" }, `Studio: ${acc.studioKeyHint}`) : null,
+            acc.outboundIp ? el("span", { className: "mono", title: `固定出口 IP: ${acc.outboundIp}` }, `IP: ${acc.outboundIp}`) : null,
             el("span", null, `P${acc.priority}`),
             el("span", null, acc.servedModels.length > 0 ? `${acc.servedModels.length} 模型` : "未同步"),
           ),
@@ -1001,6 +1003,15 @@ function openAccountDialog(existing = null) {
   $("acc-studioKey").placeholder = isEdit && existing.hasStudioKey ? "已配置（输入新值覆盖，留空不变）" : "可选：用于额度与模型查询";
   $("acc-baseURL").value = isEdit ? existing.baseURL : state.settings?.defaultBaseURL || "https://api.mistral.ai/v1";
   $("acc-priority").value = String(isEdit ? existing.priority : 100);
+  const ipPool = Array.isArray(state.overview?.outboundIps) ? state.overview.outboundIps : [];
+  const ipList = $("acc-outboundIp-list");
+  clearNode(ipList);
+  for (const ip of ipPool) ipList.append(el("option", { value: ip }));
+  $("acc-outboundIp").value = isEdit ? existing.outboundIp || "" : "";
+  $("acc-outboundIp-hint").textContent =
+    ipPool.length > 0
+      ? `已配置出口 IP 池：${ipPool.join("、")}。留空则自动均衡固定分配，绑定后该账号不会跨 IP 漂移。`
+      : "未配置 OUTBOUND_IPS 时留空即可；若宿主机有多个出口 IP，也可手动填写指定 IP。";
   $("acc-form-error").textContent = "";
   dlg.showModal();
 }
@@ -1094,8 +1105,12 @@ async function handleAccountFormSubmit(e) {
   };
   const apiKey = $("acc-apiKey").value.trim();
   const studioApiKey = $("acc-studioKey").value.trim();
+  const outboundIp = $("acc-outboundIp").value.trim();
   if (apiKey) payload.apiKey = apiKey;
   if (studioApiKey) payload.studioApiKey = studioApiKey;
+  if (outboundIp || !id || (state.overview?.outboundIps || []).length === 0) {
+    payload.outboundIp = outboundIp;
+  }
 
   const btn = $("acc-submit-btn");
   btn.disabled = true;

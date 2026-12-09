@@ -638,4 +638,53 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
     assert.equal(summary.counts.healthy, 4); // vibeOnlyExhausted + activeNormal + paygExhausted + neverFetched
     assert.equal(summary.counts.coolingDown, 0);
   });
+
+  it("assigns and permanently pins one fixed outbound IP per account across pool growth", async () => {
+    const { closeHttpClient, getUpstreamDispatcher, upstreamFetch } = await import("../src/http-client.js");
+    const http = await import("node:http");
+
+    const ips = ["198.2.222.214", "198.2.210.178", "198.2.210.188"];
+    const config = loadConfig({ dbPath: ":memory:", seedApiKey: "", outboundIps: ips });
+    store = new GatewayStore(config);
+
+    // 6 new accounts auto-balance 2 / 2 / 2 across the 3 outbound IPs
+    const created = [];
+    for (let i = 1; i <= 6; i += 1) {
+      created.push(store.createAccount({ name: `Acc-${i}`, apiKey: `key-${i}` }));
+    }
+    const counts = new Map(ips.map((ip) => [ip, 0]));
+    for (const acc of created) {
+      assert.ok(ips.includes(acc.outboundIp), `expected assigned IP for ${acc.name}`);
+      counts.set(acc.outboundIp, (counts.get(acc.outboundIp) || 0) + 1);
+    }
+    assert.deepEqual([...counts.values()], [2, 2, 2]);
+
+    // Adding a 4th IP later must NEVER reassign existing accounts' pinned IPs; only new accounts use it
+    const originalIps = new Map(created.map((acc) => [acc.id, acc.outboundIp]));
+    config.outboundIps = [...ips, "198.2.210.189"];
+    assert.equal(store.ensureAccountOutboundIps(), 0);
+    for (const acc of created) {
+      assert.equal(store.getAccount(acc.id).outboundIp, originalIps.get(acc.id));
+    }
+    const seventh = store.createAccount({ name: "Acc-7", apiKey: "key-7" });
+    assert.equal(seventh.outboundIp, "198.2.210.189");
+
+    // Per-IP dispatchers are cached separately and localAddress binding works cleanly
+    const d1 = getUpstreamDispatcher("127.0.0.1");
+    const d2 = getUpstreamDispatcher("127.0.0.1");
+    const dDefault = getUpstreamDispatcher("");
+    assert.equal(d1, d2);
+    assert.notEqual(d1, dDefault);
+
+    const server = http.createServer((req, res) => res.end(req.socket.remoteAddress || ""));
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const addr = server.address();
+      const resp = await upstreamFetch(`http://127.0.0.1:${addr.port}/`, { localAddress: "127.0.0.1" });
+      assert.equal(await resp.text(), "127.0.0.1");
+    } finally {
+      await closeHttpClient();
+      server.close();
+    }
+  });
 });

@@ -293,6 +293,7 @@ export async function handleOpenAiChatCompletions(req, res, { store, pool, auth,
             headers,
             body: payloadJson,
             signal,
+            localAddress: account.outboundIp,
           });
         } catch (err) {
           clearFtTimer();

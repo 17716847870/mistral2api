@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { DEFAULT_GATEWAY_SETTINGS, loadConfig, normalizeGatewaySettings, parseWorkers } from "../src/config.js";
+import { DEFAULT_GATEWAY_SETTINGS, loadConfig, normalizeGatewaySettings, parseOutboundIps, parseWorkers } from "../src/config.js";
 import { resolveAttemptTimeoutMs } from "../src/proxy.js";
 
 describe("cluster worker count parsing", () => {
@@ -60,5 +60,19 @@ describe("request body size limit", () => {
     assert.equal(loadConfig({}, { MAX_BODY_BYTES: "" }).maxBodyBytes, 128 * 1024 * 1024);
     assert.equal(loadConfig({}, { MAX_BODY_BYTES: "67108864" }).maxBodyBytes, 64 * 1024 * 1024);
     assert.equal(loadConfig({ maxBodyBytes: 1024 }, {}).maxBodyBytes, 64 * 1024);
+  });
+});
+
+describe("outbound egress IP pool parsing", () => {
+  it("parses, validates, and deduplicates OUTBOUND_IPS", () => {
+    assert.deepEqual(
+      parseOutboundIps("198.2.222.214, 198.2.210.178 , invalid-ip, 198.2.210.188, 198.2.210.178"),
+      ["198.2.222.214", "198.2.210.178", "198.2.210.188"],
+    );
+    assert.deepEqual(loadConfig({}, { OUTBOUND_IPS: "" }).outboundIps, []);
+    assert.deepEqual(
+      loadConfig({}, { OUTBOUND_IPS: "198.2.222.214,198.2.210.178" }).outboundIps,
+      ["198.2.222.214", "198.2.210.178"],
+    );
   });
 });

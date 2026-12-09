@@ -99,11 +99,12 @@ export function describeFetchError(err) {
   return details.length > 0 ? `${message} (${details.join(": ")})` : message;
 }
 
-async function fetchJson(url, headers = {}, timeoutMs = 15000) {
+async function fetchJson(url, headers = {}, timeoutMs = 15000, localAddress = "") {
   const response = await upstreamFetch(url, {
     method: "GET",
     redirect: "error",
     signal: AbortSignal.timeout(timeoutMs),
+    localAddress,
     headers: {
       accept: "application/json",
       "user-agent": ATTRIBUTION_UA,
@@ -828,7 +829,7 @@ export class AccountPool {
 
     const readEndpoint = async (subpath) => {
       try {
-        const res = await fetchJson(`${base}/${subpath}`, { authorization: `Bearer ${key}` });
+        const res = await fetchJson(`${base}/${subpath}`, { authorization: `Bearer ${key}` }, 15000, account.outboundIp);
         if (res.headers) this.captureLimits(account.id, res.headers, res.status);
         if (res.ok) return res.payload;
         return { error: `HTTP ${res.status}` };

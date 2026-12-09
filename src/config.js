@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { isIP } from "node:net";
 import os from "node:os";
 import path from "node:path";
 
@@ -119,6 +120,23 @@ function parseNonNegInt(value, fallback, max) {
   return Math.min(max, Math.floor(num));
 }
 
+export function parseOutboundIps(raw) {
+  const items = Array.isArray(raw)
+    ? raw
+    : String(raw ?? "")
+        .split(/[\s,;]+/)
+        .filter(Boolean);
+  const seen = new Set();
+  const out = [];
+  for (const item of items) {
+    const ip = String(item ?? "").trim();
+    if (!ip || isIP(ip) === 0 || seen.has(ip)) continue;
+    seen.add(ip);
+    out.push(ip);
+  }
+  return out;
+}
+
 /**
  * Load runtime configuration from environment variables plus optional overrides.
  */
@@ -152,6 +170,7 @@ export function loadConfig(overrides = {}, env = process.env) {
   const logFlushIntervalMs = parseNonNegInt(overrides.logFlushIntervalMs ?? env.LOG_FLUSH_INTERVAL_MS, 1_000, 10_000);
   const logErrorsOnly = parseBool(overrides.logErrorsOnly ?? env.LOG_ERRORS_ONLY, false);
   const usageCacheTtlMs = parseNonNegInt(overrides.usageCacheTtlMs ?? env.USAGE_CACHE_TTL_MS, 15_000, 300_000);
+  const outboundIps = parseOutboundIps(overrides.outboundIps ?? env.OUTBOUND_IPS);
 
   return {
     host,
@@ -173,6 +192,7 @@ export function loadConfig(overrides = {}, env = process.env) {
     logFlushIntervalMs,
     logErrorsOnly,
     usageCacheTtlMs,
+    outboundIps,
   };
 }
 

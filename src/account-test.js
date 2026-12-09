@@ -183,6 +183,7 @@ export async function runAccountStreamTest({ account, modelId, modelEntry, setti
         },
         body: payloadJson,
         signal: controller.signal,
+        localAddress: account.outboundIp,
       });
     } catch (err) {
       return {

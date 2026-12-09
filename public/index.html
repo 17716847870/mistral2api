@@ -114,7 +114,7 @@
                     id="account-search-input"
                     name="q"
                     type="search"
-                    placeholder="按账号名称、Key 或套餐搜索…"
+                    placeholder="按账号名称、Key、套餐或出口 IP 搜索…"
                     autocorrect="off"
                     autocapitalize="none"
                     spellcheck="false"
@@ -607,6 +607,22 @@
         </div>
       </div>
 
+      <div class="field" id="acc-outboundIp-field">
+        <label for="acc-outboundIp">固定出口 IP（可选）</label>
+        <input
+          id="acc-outboundIp"
+          name="outboundIp"
+          type="text"
+          list="acc-outboundIp-list"
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+          placeholder="留空则按出口 IP 池自动均衡固定分配"
+        >
+        <datalist id="acc-outboundIp-list"></datalist>
+        <span id="acc-outboundIp-hint" class="hint">绑定后该账号所有请求固定从该 IP 发出，不跨 IP 漂移。</span>
+      </div>
+
       <div id="acc-form-error" class="field-error" role="alert"></div>
 
       <div class="dialog-actions">
@@ -794,6 +810,6 @@
     </form>
   </dialog>
 
-  <script type="module" src="/app.js?v=17"></script>
+  <script type="module" src="/app.js?v=18"></script>
 </body>
 </html>

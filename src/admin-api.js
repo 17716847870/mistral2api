@@ -44,12 +44,14 @@ export function parseAccountImportPayload(body) {
       priorityValue !== null &&
       priorityValue !== '' &&
       Number.isFinite(Number(priorityValue));
+    const outboundIp = typeof item?.outboundIp === 'string' ? item.outboundIp.trim() : '';
     return {
       lineNo: index + 1,
       name: typeof item?.name === 'string' ? item.name.trim() : '',
       apiKey: typeof item?.apiKey === 'string' ? item.apiKey.trim() : '',
       studioApiKey: typeof item?.studioApiKey === 'string' ? item.studioApiKey.trim() : '',
       baseURL: typeof item?.baseURL === 'string' ? item.baseURL.trim() : '',
+      ...(outboundIp ? { outboundIp } : {}),
       enabled: typeof item?.enabled === 'boolean' ? item.enabled : undefined,
       priority: hasPriority ? Math.round(Number(priorityValue)) : undefined,
     };
@@ -236,6 +238,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
         usage24h: usage24h.totals,
         usage7d: usage7d.totals,
         settings: store.getSettings(),
+        outboundIps: config.outboundIps || [],
         proxyAuth: {
           allowUnauthenticatedProxy: config.allowUnauthenticatedProxy,
           staticKeyCount: config.proxyApiKeys.length,
@@ -257,6 +260,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
         apiKey: body?.apiKey,
         studioApiKey: body?.studioApiKey,
         baseURL: body?.baseURL || store.getSettings().defaultBaseURL,
+        outboundIp: body?.outboundIp,
         enabled: body?.enabled !== false,
         priority: body?.priority ?? 100,
       });
@@ -279,6 +283,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
         apiKey: account.apiKey,
         studioApiKey: account.studioApiKey,
         baseURL: account.baseURL,
+        outboundIp: account.outboundIp || "",
         enabled: account.enabled,
         priority: account.priority,
       }));
@@ -335,6 +340,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
             apiKey: item.apiKey,
             studioApiKey: item.studioApiKey,
             baseURL: item.baseURL || defaultBaseURL,
+            outboundIp: item.outboundIp,
             enabled: item.enabled ?? enabled,
             priority: item.priority ?? priority,
           });
