@@ -545,7 +545,7 @@ function renderOverview() {
 
   $("app-version").textContent = `v${data.version}`;
   const counts = data.pool.counts;
-  const exhaustedCount = Number(counts.exhausted) || 0;
+  const exhaustedCount = Number(counts.quotaExhausted ?? counts.exhausted) || 0;
   const chip = $("pool-health-chip");
   if (counts.total === 0) {
     chip.className = "chip chip-warn";
@@ -553,13 +553,12 @@ function renderOverview() {
   } else if (counts.healthy > 0) {
     chip.className = "chip chip-success";
     chip.textContent = `${counts.healthy}/${counts.enabled} 账号可用`;
-  } else if (exhaustedCount > 0 && counts.coolingDown === 0) {
-    chip.className = "chip chip-danger";
-    chip.textContent = `${exhaustedCount} 额度已耗尽`;
   } else {
     chip.className = "chip chip-danger";
-    chip.textContent =
-      exhaustedCount > 0 ? `${counts.coolingDown} 冷却中 · ${exhaustedCount} 已耗尽` : `${counts.coolingDown} 冷却中`;
+    const parts = [];
+    if (counts.coolingDown > 0) parts.push(`${counts.coolingDown} 冷却中`);
+    if (exhaustedCount > 0) parts.push(`${exhaustedCount} 额度耗尽`);
+    chip.textContent = parts.join(" · ") || "暂无可用账号";
   }
 
   const grid = $("overview-stats");
@@ -734,7 +733,7 @@ function renderAccounts() {
         : exhausted
           ? el(
               "span",
-              { className: "chip chip-danger" },
+              { className: "chip chip-danger", title: "Vibe Code 与 Studio/API 额度均已耗尽，不再参与调度" },
               mode === "vibe_only" ? "Vibe 已耗尽" : mode === "api_only" ? "Studio 已耗尽" : "额度已耗尽",
             )
           : el("span", { className: "chip chip-success" }, "可用");
@@ -2007,13 +2006,11 @@ function wireEvents() {
       if (Number.isFinite(refreshed) && Number.isFinite(skipped) && skipped > 0) {
         showBanner(
           refreshed > 0
-            ? `已刷新 ${refreshed} 个可用账号的额度，跳过 ${skipped} 个双额度已耗尽账号。`
-            : `全部 ${skipped} 个启用账号的双额度均已耗尽，已跳过刷新。`,
+            ? `已刷新 ${refreshed} 个可用/到期探测账号，跳过 ${skipped} 个未到 6 小时探测期的耗尽账号。`
+            : `全部 ${skipped} 个耗尽账号均未到 6 小时探测期，已跳过刷新。`,
         );
-      } else if (Number.isFinite(refreshed)) {
-        showBanner(`已刷新 ${refreshed} 个启用账号的额度信息。`);
       } else {
-        showBanner("已刷新全部启用账号的额度信息。");
+        showBanner("已刷新普通账号及已到 6 小时探测时间的耗尽账号。");
       }
     } catch (err) {
       showBanner(err.message, "error");

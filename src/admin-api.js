@@ -400,7 +400,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
         return;
       }
       if (action === "refresh-budget") {
-        const account = await pool.refreshAccountBudget(accountId);
+        const account = await pool.refreshAccountBudget(accountId, { force: true });
         sendJson(res, 200, { ok: true, account });
         return;
       }

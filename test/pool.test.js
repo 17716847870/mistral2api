@@ -72,6 +72,96 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
     assert.equal(pool.getPoolSummary().accounts[0].activeBucket, "api");
   });
 
+  it("treats an account as unavailable when both budget buckets are exhausted", () => {
+    const { store, pool } = setupPool();
+    const account = store.createAccount({ name: "DoubleExhausted", apiKey: "key-double" });
+
+    store.updateAccountBudget(account.id, {
+      vibe: { percent: 100, used: 300, total: 300, currency: "USD" },
+      apiMeter: { percent: 100, used: 30, total: 30, currency: "USD" },
+    });
+
+    const selected = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" });
+    assert.deepEqual(selected.candidates, []);
+    assert.equal(selected.blockedReason, "quota");
+    const summary = pool.getPoolSummary();
+    assert.equal(summary.accounts[0].activeBucket, "exhausted");
+    assert.equal(summary.counts.healthy, 0);
+    assert.equal(summary.counts.quotaExhausted, 1);
+  });
+
+  it("keeps the last exhausted budget snapshot when a quota read fails", () => {
+    const { store } = setupPool();
+    const account = store.createAccount({ name: "BudgetSnapshot", apiKey: "key-snapshot" });
+
+    store.updateAccountBudget(account.id, {
+      vibe: { percent: 100, used: 300, total: 300, currency: "USD" },
+      apiMeter: { percent: 100, used: 30, total: 30, currency: "USD" },
+      payg: true,
+      vibePayg: true,
+      at: Date.now() - 1_000,
+    });
+    store.updateAccountBudget(account.id, { budgetError: "fetch failed" });
+
+    const preserved = store.getAccount(account.id);
+    assert.equal(preserved.vibe.percent, 100);
+    assert.equal(preserved.apiMeter.percent, 100);
+    assert.equal(preserved.payg, true);
+    assert.equal(preserved.vibePayg, true);
+    assert.match(preserved.budgetError, /fetch failed/);
+
+    store.updateAccountBudget(account.id, { vibe: null });
+    assert.equal(store.getAccount(account.id).vibe, null);
+  });
+
+  it("probes double-exhausted accounts every six hours sequentially and keeps manual refresh available", async () => {
+    const { store, pool } = setupPool();
+    const active = store.createAccount({ name: "Active", apiKey: "key-active" });
+    const exhaustedA = store.createAccount({ name: "Exhausted A", apiKey: "key-exhausted-a" });
+    const exhaustedB = store.createAccount({ name: "Exhausted B", apiKey: "key-exhausted-b" });
+    const exhaustedBudget = {
+      vibe: { percent: 100, used: 300, total: 300, currency: "USD" },
+      apiMeter: { percent: 100, used: 30, total: 30, currency: "USD" },
+    };
+    const oldReadAt = Date.now() - 6 * 60 * 60 * 1000 - 1;
+    store.updateAccountBudget(exhaustedA.id, { ...exhaustedBudget, at: oldReadAt });
+    store.updateAccountBudget(exhaustedB.id, { ...exhaustedBudget, at: oldReadAt });
+
+    const calls = [];
+    const callOptions = [];
+    let activeCalls = 0;
+    let maxConcurrent = 0;
+    pool.refreshAccountBudget = async (accountId, options = {}) => {
+      calls.push(accountId);
+      callOptions.push(options);
+      activeCalls += 1;
+      maxConcurrent = Math.max(maxConcurrent, activeCalls);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      activeCalls -= 1;
+      return store.getAccount(accountId);
+    };
+
+    const automatic = await pool.refreshAllBudgets({ exhaustedProbeStaggerMs: 0 });
+    assert.deepEqual(new Set(calls), new Set([active.id, exhaustedA.id, exhaustedB.id]));
+    assert.equal(calls[calls.length - 1], exhaustedB.id);
+    assert.equal(maxConcurrent, 1);
+    assert.equal(automatic.every((row) => row.skipped === false), true);
+
+    store.updateAccountBudget(exhaustedA.id, { ...exhaustedBudget, at: Date.now() });
+    store.updateAccountBudget(exhaustedB.id, { ...exhaustedBudget, at: Date.now() });
+    calls.length = 0;
+    const recent = await pool.refreshAllBudgets();
+    assert.deepEqual(calls, [active.id]);
+    assert.equal(recent.find((row) => row.accountId === exhaustedA.id).skipped, true);
+    assert.equal(recent.find((row) => row.accountId === exhaustedB.id).skipped, true);
+
+    calls.length = 0;
+    callOptions.length = 0;
+    await pool.refreshAccountBudget(exhaustedA.id, { force: true });
+    assert.deepEqual(calls, [exhaustedA.id]);
+    assert.equal(callOptions[0].force, true);
+  });
+
   it("schedules per-account Studio/API fallback accounts alongside Vibe accounts across the pool", () => {
     const { store, pool } = setupPool();
     const a1 = store.createAccount({ name: "Acc1-Studio", apiKey: "key-1", priority: 1 });
@@ -510,7 +600,7 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
       apiMeter: { percent: 100, used: 30, total: 30, currency: "USD", resetAt: futureReset },
     });
     store.updateAccountBudget(pastResetExhausted.id, {
-      at: Date.now(),
+      at: Date.now() - 120_000,
       vibe: { percent: 100, used: 300, total: 300, currency: "USD", resetAt: pastReset },
       apiMeter: { percent: 100, used: 30, total: 30, currency: "USD", resetAt: futureReset },
     });
@@ -537,14 +627,14 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
 
     // Explicit includeExhausted override still refreshes dual-exhausted accounts
     refreshedIds.length = 0;
-    await pool.refreshAllBudgets({ includeExhausted: true });
+    await pool.refreshAllBudgets({ includeExhausted: true, exhaustedProbeStaggerMs: 0 });
     assert.equal(refreshedIds.includes(bothExhausted.id), true);
 
     // Pool summary must NOT count dual-exhausted accounts as healthy/available
     const summary = pool.getPoolSummary();
     assert.equal(summary.counts.total, 7);
     assert.equal(summary.counts.enabled, 6);
-    assert.equal(summary.counts.exhausted, 2); // bothExhausted + pastResetExhausted (snapshot still 100% until refreshed)
+    assert.equal(summary.counts.quotaExhausted, 2); // bothExhausted + pastResetExhausted (snapshot still 100% until refreshed)
     assert.equal(summary.counts.healthy, 4); // vibeOnlyExhausted + activeNormal + paygExhausted + neverFetched
     assert.equal(summary.counts.coolingDown, 0);
   });

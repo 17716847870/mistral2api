@@ -528,10 +528,11 @@
                   <input id="set-maxFailoverAttempts" name="maxFailoverAttempts" type="number" min="1" max="20" required>
                 </div>
                 <div class="field">
-                  <label for="set-budgetRefreshIntervalMin">后台自动刷新额度间隔 (分钟, 0=关闭)</label>
+                  <label for="set-budgetRefreshIntervalMin">后台自动刷新额度间隔 (分钟, 0=关闭普通账号刷新)</label>
                   <input id="set-budgetRefreshIntervalMin" name="budgetRefreshIntervalMin" type="number" min="0" max="1440" required>
                 </div>
               </div>
+              <span class="hint">双额度耗尽账号不受上面的刷新间隔影响：即使这里设为 0，也会从本次额度读取完成时开始计时，每 6 小时只探测一次；多个到期账号按先后顺序逐个、间隔调用，不会批量并发。</span>
               <div class="inline-numbers">
                 <div class="field">
                   <label for="set-logRetentionDays">请求日志保留天数 (0=永久)</label>
@@ -793,6 +794,6 @@
     </form>
   </dialog>
 
-  <script type="module" src="/app.js?v=16"></script>
+  <script type="module" src="/app.js?v=17"></script>
 </body>
 </html>

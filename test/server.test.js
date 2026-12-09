@@ -289,6 +289,11 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
     assert.ok(disc.models.some((m) => m.id === "mistral-brand-new-2612"));
 
     // 5b. Per-account stream test bypasses pool routing and only hits the selected account.
+    app.store.setAccountCooldown(acc2.id, {
+      until: Date.now() + 60_000,
+      reason: "520 SERVER",
+      lastError: "temporary upstream error",
+    });
     const testHitsBefore = mockState.chatHits.length;
     const accountTest = await fetch(
       `${appBase}/api/accounts/${encodeURIComponent(acc2.id)}/test-stream`,
@@ -311,6 +316,10 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
     assert.equal(testHits[0].key, "vibe-key-2");
     assert.equal(testHits[0].body.stream, true);
     assert.equal(testHits[0].body.messages[0].content, "hi");
+    const recoveredTestAccount = app.store.getAccount(acc2.id);
+    assert.equal(recoveredTestAccount.cooldownUntil, 0);
+    assert.equal(recoveredTestAccount.cooldownReason, "");
+    assert.equal(recoveredTestAccount.lastError, "");
 
     // 6. Create a Gateway Proxy API Key and verify it remains copyable from list
     const keyCreated = await fetch(`${appBase}/api/api-keys`, {

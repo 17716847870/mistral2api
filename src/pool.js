@@ -10,6 +10,13 @@ const SESSION_AFFINITY_MAX = 10_000;
 const PRUNE_INTERVAL_MS = 2 * 60 * 1000;
 const PRUNE_DRAIN_DELAY_MS = 250;
 const LIMIT_REPORT_THROTTLE_MS = 2_000;
+export const EXHAUSTED_BUDGET_PROBE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+export const EXHAUSTED_BUDGET_PROBE_STAGGER_MS = 10_000;
+const EXHAUSTED_BUDGET_PROBE_CHECK_MS = 60 * 1000;
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function headerValue(headers, name) {
   if (!headers) return undefined;
@@ -142,6 +149,9 @@ export class AccountPool {
     this.pruneTimer = null;
     this.initialPruneTimer = null;
     this.pruneDrainTimer = null;
+    this.exhaustedProbeTimer = null;
+    this.budgetRefreshAllInFlight = null;
+    this.accountBudgetRefreshesInFlight = new Map();
   }
 
   startBackgroundRefresh() {
@@ -154,6 +164,14 @@ export class AccountPool {
       }, minutes * 60 * 1000);
       if (typeof this.refreshTimer.unref === "function") this.refreshTimer.unref();
     }
+
+    // Exhausted accounts get their own scheduler so the normal budget refresh can
+    // still be disabled with 0 while the 6-hour exhausted-account probe remains active.
+    this.exhaustedProbeTimer = setInterval(() => {
+      this.refreshAllBudgets({ includeRegular: false }).catch(() => {});
+    }, EXHAUSTED_BUDGET_PROBE_CHECK_MS);
+    if (typeof this.exhaustedProbeTimer.unref === "function") this.exhaustedProbeTimer.unref();
+
     this.#scheduleLogPruning();
   }
 
@@ -194,6 +212,10 @@ export class AccountPool {
     if (this.refreshTimer) {
       clearInterval(this.refreshTimer);
       this.refreshTimer = null;
+    }
+    if (this.exhaustedProbeTimer) {
+      clearInterval(this.exhaustedProbeTimer);
+      this.exhaustedProbeTimer = null;
     }
     if (this.pruneTimer) {
       clearInterval(this.pruneTimer);
@@ -421,18 +443,31 @@ export class AccountPool {
     return pct >= 99.9;
   }
 
-  #isMeterPastReset(meter, now) {
+  #isMeterPastReset(meter, now, lastReadAt) {
     if (!meter || typeof meter.resetAt !== "string") return false;
     const resetMs = Date.parse(meter.resetAt);
-    return Number.isFinite(resetMs) && resetMs <= now;
+    return Number.isFinite(resetMs) && resetMs <= now && lastReadAt < resetMs;
   }
 
-  #shouldSkipBudgetRefresh(acc, now = Date.now()) {
-    if (!this.#isBucketSnapshotExhausted(acc, "vibe")) return false;
-    if (!this.#isBucketSnapshotExhausted(acc, "api")) return false;
-    if (this.#isMeterPastReset(acc.vibe, now)) return false;
-    if (this.#isMeterPastReset(acc.apiMeter, now)) return false;
-    return true;
+  #isAccountQuotaExhausted(acc, now = Date.now()) {
+    const bucketOrder = this.#bucketOrderFor(this.store.getSettings());
+    return (
+      bucketOrder.length > 0 &&
+      bucketOrder.every(
+        (bucket) =>
+          this.#getBucketCooldownUntil(acc.id, bucket) > now || this.#isBucketSnapshotExhausted(acc, bucket),
+      )
+    );
+  }
+
+  #isExhaustedBudgetProbeDue(acc, now = Date.now()) {
+    if (!this.#isAccountQuotaExhausted(acc, now)) return false;
+    const lastReadAt = Number(acc.budgetUpdatedAt) || 0;
+    if (lastReadAt <= 0 || now - lastReadAt >= EXHAUSTED_BUDGET_PROBE_INTERVAL_MS) return true;
+    return (
+      this.#isMeterPastReset(acc.vibe, now, lastReadAt) ||
+      this.#isMeterPastReset(acc.apiMeter, now, lastReadAt)
+    );
   }
 
   #bucketOrderFor(settings) {
@@ -657,28 +692,6 @@ export class AccountPool {
       }
     }
 
-    // Pass 2: If every bucket's cached snapshot looked full (e.g., stale snapshot after monthly reset)
-    // and is NOT actively cooled down at runtime, still allow a probe attempt so stale snapshots never deadlock.
-    if (candidates.length === 0) {
-      const probeEntries = [];
-      for (const acc of ready) {
-        const nonCooled = bucketOrder.filter((bucket) => this.#getBucketCooldownUntil(acc.id, bucket) <= now);
-        if (nonCooled.length > 0) {
-          probeEntries.push({
-            account: acc,
-            primaryBucket: nonCooled[0],
-            fallbackBuckets: nonCooled.slice(1),
-          });
-        }
-      }
-      for (const entry of sortGroup(probeEntries)) {
-        pushCandidate(entry.account, entry.primaryBucket);
-        for (const fallbackBucket of entry.fallbackBuckets) {
-          pushCandidate(entry.account, fallbackBucket);
-        }
-      }
-    }
-
     const maxAttempts = Math.max(bucketOrder.length, settings.maxFailoverAttempts || 3);
     const maxCandidates = Math.min(candidates.length, maxAttempts * Math.max(1, bucketOrder.length));
     return {
@@ -787,9 +800,28 @@ export class AccountPool {
   /**
    * Read subscription & budget meters from Mistral for one account.
    */
-  async refreshAccountBudget(accountId) {
+  refreshAccountBudget(accountId, options = {}) {
+    const key = String(accountId ?? "");
+    if (!key) return Promise.reject(new Error("Account not found."));
+    const existing = this.accountBudgetRefreshesInFlight.get(key);
+    if (existing) return existing;
+
+    let operation;
+    operation = this.#refreshAccountBudget(key, options).finally(() => {
+      if (this.accountBudgetRefreshesInFlight.get(key) === operation) {
+        this.accountBudgetRefreshesInFlight.delete(key);
+      }
+    });
+    this.accountBudgetRefreshesInFlight.set(key, operation);
+    return operation;
+  }
+
+  async #refreshAccountBudget(accountId, { force = false } = {}) {
     const account = this.store.getAccount(accountId, { includeSecrets: true });
     if (!account) throw new Error("Account not found.");
+    if (!force && this.#isAccountQuotaExhausted(account) && !this.#isExhaustedBudgetProbeDue(account)) {
+      return account;
+    }
     const key = account.studioApiKey || account.apiKey;
     if (!key) throw new Error("Account has no API key.");
     const base = (account.baseURL || DEFAULT_BASE_URL).replace(/\/+$/, "");
@@ -810,13 +842,28 @@ export class AccountPool {
       readEndpoint(BILLING_BUDGET_PATH),
     ]);
 
+    const subscriptionSucceeded = Boolean(subscription) && !subscription.error;
+    const budgetSucceeded = Boolean(budget) && !budget.error;
+    const readMeter = (field) => {
+      if (!budgetSucceeded || !Object.prototype.hasOwnProperty.call(budget, field)) return undefined;
+      return meterOf(budget[field]);
+    };
+
+    // A failed quota read must not erase the last known exhausted snapshot. Undefined
+    // fields are preserved by updateAccountBudget; only an explicit null clears them.
     const updated = this.store.updateAccountBudget(account.id, {
       at: Date.now(),
       plan: typeof subscription?.plan_name === "string" ? subscription.plan_name : undefined,
-      payg: subscription?.payg_enabled === true,
-      vibePayg: subscription?.vibe_payg_enabled === true,
-      vibe: meterOf(budget?.vibe_budget),
-      apiMeter: meterOf(budget?.api_budget),
+      payg:
+        subscriptionSucceeded && Object.prototype.hasOwnProperty.call(subscription, "payg_enabled")
+          ? subscription.payg_enabled === true
+          : undefined,
+      vibePayg:
+        subscriptionSucceeded && Object.prototype.hasOwnProperty.call(subscription, "vibe_payg_enabled")
+          ? subscription.vibe_payg_enabled === true
+          : undefined,
+      vibe: readMeter("vibe_budget"),
+      apiMeter: readMeter("api_budget"),
       subscriptionError: subscription?.error,
       budgetError: budget?.error,
     });
@@ -830,34 +877,95 @@ export class AccountPool {
     return updated;
   }
 
-  async refreshAllBudgets({ includeExhausted = false } = {}) {
+  refreshAllBudgets(options = {}) {
+    const includeRegular = options.includeRegular !== false;
+    const existing = this.budgetRefreshAllInFlight;
+    if (existing) {
+      if (!includeRegular || existing.includeRegular) return existing.promise;
+      // An exhausted-only probe must not swallow a simultaneous regular refresh.
+      // Queue one full refresh after it; additional callers reuse that queued refresh.
+      return existing.promise.catch(() => {}).then(() => this.refreshAllBudgets(options));
+    }
+
+    let operation;
+    operation = this.#refreshAllBudgets(options).finally(() => {
+      if (this.budgetRefreshAllInFlight?.promise === operation) this.budgetRefreshAllInFlight = null;
+    });
+    this.budgetRefreshAllInFlight = { includeRegular, promise: operation };
+    return operation;
+  }
+
+  async #refreshAllBudgets({
+    includeRegular = true,
+    includeExhausted = false,
+    exhaustedProbeStaggerMs = EXHAUSTED_BUDGET_PROBE_STAGGER_MS,
+  } = {}) {
     const now = Date.now();
     const accounts = this.store.listAccounts().filter((a) => a.enabled);
-    const toRefresh = [];
-    const skipped = [];
-    for (const acc of accounts) {
-      if (!includeExhausted && this.#shouldSkipBudgetRefresh(acc, now)) {
-        skipped.push({
-          accountId: acc.id,
-          ok: true,
-          skipped: true,
-          reason: "both_budgets_exhausted",
-          account: acc,
-        });
+    const skippedIds = new Set();
+    const regularAccounts = [];
+    const exhaustedProbes = [];
+
+    for (const account of accounts) {
+      if (this.#isAccountQuotaExhausted(account, now)) {
+        if (includeExhausted || this.#isExhaustedBudgetProbeDue(account, now)) exhaustedProbes.push(account);
+        else skippedIds.add(account.id);
+      } else if (includeRegular) {
+        regularAccounts.push(account);
       } else {
-        toRefresh.push(acc);
+        skippedIds.add(account.id);
       }
     }
 
-    const settled = await Promise.allSettled(toRefresh.map((a) => this.refreshAccountBudget(a.id)));
-    const refreshed = settled.map((res, i) => ({
-      accountId: toRefresh[i].id,
-      ok: res.status === "fulfilled",
-      skipped: false,
-      account: res.status === "fulfilled" ? res.value : undefined,
-      error: res.status === "rejected" ? String(res.reason?.message ?? res.reason) : undefined,
-    }));
-    return [...refreshed, ...skipped];
+    // Probe exhausted accounts from oldest to newest, one at a time, so a large pool
+    // never bursts the quota API all at once. Each account's next 6-hour window starts
+    // from its most recent quota read in updateAccountBudget().
+    exhaustedProbes.sort(
+      (a, b) => (a.budgetUpdatedAt || 0) - (b.budgetUpdatedAt || 0) || a.createdAt - b.createdAt,
+    );
+
+    const resultsById = new Map();
+    const regularResults = await Promise.allSettled(
+      regularAccounts.map((account) => this.refreshAccountBudget(account.id)),
+    );
+    regularAccounts.forEach((account, i) => {
+      const res = regularResults[i];
+      resultsById.set(account.id, {
+        accountId: account.id,
+        ok: res.status === "fulfilled",
+        skipped: false,
+        account: res.status === "fulfilled" ? res.value : undefined,
+        error: res.status === "rejected" ? String(res.reason?.message ?? res.reason) : undefined,
+      });
+    });
+
+    for (let i = 0; i < exhaustedProbes.length; i += 1) {
+      const account = exhaustedProbes[i];
+      try {
+        const updated = await this.refreshAccountBudget(
+          account.id,
+          includeExhausted ? { force: true } : undefined,
+        );
+        resultsById.set(account.id, { accountId: account.id, ok: true, skipped: false, account: updated });
+      } catch (err) {
+        resultsById.set(account.id, {
+          accountId: account.id,
+          ok: false,
+          skipped: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      if (i < exhaustedProbes.length - 1 && exhaustedProbeStaggerMs > 0) {
+        await delay(exhaustedProbeStaggerMs);
+      }
+    }
+
+    return accounts.map((account) => {
+      if (skippedIds.has(account.id)) {
+        return { accountId: account.id, ok: true, skipped: true, reason: "both_budgets_exhausted", account };
+      }
+      return resultsById.get(account.id);
+    });
   }
 
   /**
@@ -908,8 +1016,8 @@ export class AccountPool {
     const accounts = this.store.listAccounts();
     let enabled = 0;
     let healthy = 0;
-    let exhausted = 0;
     let coolingDown = 0;
+    let quotaExhausted = 0;
     let vibeUsed = 0;
     let vibeTotal = 0;
     let apiUsed = 0;
@@ -937,7 +1045,7 @@ export class AccountPool {
       if (!acc.enabled) continue;
       enabled += 1;
       if (blockedUntil > now) coolingDown += 1;
-      else if (acc.activeBucket === "exhausted") exhausted += 1;
+      else if (acc.activeBucket === "exhausted") quotaExhausted += 1;
       else healthy += 1;
 
       if (acc.vibe && typeof acc.vibe.used === "number" && typeof acc.vibe.total === "number") {
@@ -960,8 +1068,8 @@ export class AccountPool {
         total: accounts.length,
         enabled,
         healthy,
-        exhausted,
         coolingDown,
+        quotaExhausted,
         inFlight: this.getTotalInFlight(),
       },
       aggregatedBudget: {

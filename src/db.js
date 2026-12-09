@@ -797,14 +797,20 @@ export class GatewayStore {
   updateAccountBudget(id, snapshot) {
     const now = Number(snapshot.at) || Date.now();
     const errorMsg = [...new Set([snapshot.subscriptionError, snapshot.budgetError].filter(Boolean))].join("; ");
+    const hasPayg = snapshot.payg !== undefined;
+    const hasVibePayg = snapshot.vibePayg !== undefined;
+    const hasVibe = snapshot.vibe !== undefined;
+    const hasApiMeter = snapshot.apiMeter !== undefined;
+    const vibeJson = snapshot.vibe === null ? "" : JSON.stringify(snapshot.vibe);
+    const apiMeterJson = snapshot.apiMeter === null ? "" : JSON.stringify(snapshot.apiMeter);
     this.db
       .prepare(
         `UPDATE accounts
          SET plan_name = COALESCE(?, plan_name),
-             payg = ?,
-             vibe_payg = ?,
-             vibe_budget_json = ?,
-             api_budget_json = ?,
+             payg = CASE WHEN ? = 1 THEN ? ELSE payg END,
+             vibe_payg = CASE WHEN ? = 1 THEN ? ELSE vibe_payg END,
+             vibe_budget_json = CASE WHEN ? = 1 THEN ? ELSE vibe_budget_json END,
+             api_budget_json = CASE WHEN ? = 1 THEN ? ELSE api_budget_json END,
              budget_updated_at = ?,
              budget_error = ?,
              updated_at = ?
@@ -812,10 +818,14 @@ export class GatewayStore {
       )
       .run(
         typeof snapshot.plan === "string" ? snapshot.plan : null,
+        hasPayg ? 1 : 0,
         snapshot.payg ? 1 : 0,
+        hasVibePayg ? 1 : 0,
         snapshot.vibePayg ? 1 : 0,
-        snapshot.vibe ? JSON.stringify(snapshot.vibe) : "",
-        snapshot.apiMeter ? JSON.stringify(snapshot.apiMeter) : "",
+        hasVibe ? 1 : 0,
+        hasVibe ? vibeJson : null,
+        hasApiMeter ? 1 : 0,
+        hasApiMeter ? apiMeterJson : null,
         now,
         errorMsg,
         now,
