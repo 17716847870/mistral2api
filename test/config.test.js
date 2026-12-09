@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { DEFAULT_GATEWAY_SETTINGS, normalizeGatewaySettings, parseWorkers } from "../src/config.js";
+import { DEFAULT_GATEWAY_SETTINGS, loadConfig, normalizeGatewaySettings, parseWorkers } from "../src/config.js";
 import { resolveAttemptTimeoutMs } from "../src/proxy.js";
 
 describe("cluster worker count parsing", () => {
@@ -51,5 +51,14 @@ describe("gateway timeout settings", () => {
     });
     assert.equal(resolveAttemptTimeoutMs(settings, true), 0);
     assert.equal(resolveAttemptTimeoutMs(settings, false), 90_000);
+  });
+});
+
+describe("request body size limit", () => {
+  it("defaults to 128 MB even when MAX_BODY_BYTES is blank and honors explicit overrides", () => {
+    assert.equal(loadConfig({}, {}).maxBodyBytes, 128 * 1024 * 1024);
+    assert.equal(loadConfig({}, { MAX_BODY_BYTES: "" }).maxBodyBytes, 128 * 1024 * 1024);
+    assert.equal(loadConfig({}, { MAX_BODY_BYTES: "67108864" }).maxBodyBytes, 64 * 1024 * 1024);
+    assert.equal(loadConfig({ maxBodyBytes: 1024 }, {}).maxBodyBytes, 64 * 1024);
   });
 });
