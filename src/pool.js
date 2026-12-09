@@ -908,6 +908,7 @@ export class AccountPool {
     const accounts = this.store.listAccounts();
     let enabled = 0;
     let healthy = 0;
+    let exhausted = 0;
     let coolingDown = 0;
     let vibeUsed = 0;
     let vibeTotal = 0;
@@ -936,6 +937,7 @@ export class AccountPool {
       if (!acc.enabled) continue;
       enabled += 1;
       if (blockedUntil > now) coolingDown += 1;
+      else if (acc.activeBucket === "exhausted") exhausted += 1;
       else healthy += 1;
 
       if (acc.vibe && typeof acc.vibe.used === "number" && typeof acc.vibe.total === "number") {
@@ -958,6 +960,7 @@ export class AccountPool {
         total: accounts.length,
         enabled,
         healthy,
+        exhausted,
         coolingDown,
         inFlight: this.getTotalInFlight(),
       },

@@ -539,5 +539,13 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
     refreshedIds.length = 0;
     await pool.refreshAllBudgets({ includeExhausted: true });
     assert.equal(refreshedIds.includes(bothExhausted.id), true);
+
+    // Pool summary must NOT count dual-exhausted accounts as healthy/available
+    const summary = pool.getPoolSummary();
+    assert.equal(summary.counts.total, 7);
+    assert.equal(summary.counts.enabled, 6);
+    assert.equal(summary.counts.exhausted, 2); // bothExhausted + pastResetExhausted (snapshot still 100% until refreshed)
+    assert.equal(summary.counts.healthy, 4); // vibeOnlyExhausted + activeNormal + paygExhausted + neverFetched
+    assert.equal(summary.counts.coolingDown, 0);
   });
 });

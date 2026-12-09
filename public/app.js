@@ -545,16 +545,21 @@ function renderOverview() {
 
   $("app-version").textContent = `v${data.version}`;
   const counts = data.pool.counts;
+  const exhaustedCount = Number(counts.exhausted) || 0;
   const chip = $("pool-health-chip");
   if (counts.total === 0) {
     chip.className = "chip chip-warn";
     chip.textContent = "未配置账号";
   } else if (counts.healthy > 0) {
     chip.className = "chip chip-success";
-    chip.textContent = `${counts.healthy}/${counts.enabled} 账号健康`;
+    chip.textContent = `${counts.healthy}/${counts.enabled} 账号可用`;
+  } else if (exhaustedCount > 0 && counts.coolingDown === 0) {
+    chip.className = "chip chip-danger";
+    chip.textContent = `${exhaustedCount} 额度已耗尽`;
   } else {
     chip.className = "chip chip-danger";
-    chip.textContent = `${counts.coolingDown} 冷却中`;
+    chip.textContent =
+      exhaustedCount > 0 ? `${counts.coolingDown} 冷却中 · ${exhaustedCount} 已耗尽` : `${counts.coolingDown} 冷却中`;
   }
 
   const grid = $("overview-stats");
@@ -587,7 +592,11 @@ function renderOverview() {
       { className: "stat-tile" },
       el("span", { className: "stat-label" }, "账号池状态"),
       el("span", { className: "stat-value" }, `${counts.healthy} / ${counts.total}`),
-      el("span", { className: "hint" }, `${counts.enabled} 已启用 · 当前并发 ${counts.inFlight || 0} · ${counts.coolingDown} 冷却中`),
+      el(
+        "span",
+        { className: "hint" },
+        `${counts.enabled} 已启用 · ${exhaustedCount} 已耗尽 · 并发 ${counts.inFlight || 0} · ${counts.coolingDown} 冷却中`,
+      ),
     ),
     el(
       "div",
@@ -631,6 +640,7 @@ function getFilteredAccounts() {
     const cooling = acc.effectiveCooldownUntil > now;
     if (statusFilter === "vibe" && (!acc.enabled || cooling || acc.activeBucket !== "vibe")) return false;
     if (statusFilter === "api" && (!acc.enabled || cooling || acc.activeBucket !== "api")) return false;
+    if (statusFilter === "exhausted" && (!acc.enabled || cooling || acc.activeBucket !== "exhausted")) return false;
     if (statusFilter === "cooling" && !cooling) return false;
     if (statusFilter === "disabled" && acc.enabled) return false;
 
@@ -705,6 +715,7 @@ function renderAccounts() {
   for (const acc of pageItems) {
     const cooling = acc.effectiveCooldownUntil > now;
     const bucketCooling = (acc.vibeCooldownUntil || 0) > now || (acc.apiCooldownUntil || 0) > now;
+    const exhausted = acc.enabled && !cooling && acc.activeBucket === "exhausted";
     const statusChip = !acc.enabled
       ? el("span", { className: "chip chip-neutral" }, "已停用")
       : cooling
@@ -720,18 +731,22 @@ function renderAccounts() {
             },
             `冷却中 · ${formatCountdown(acc.effectiveCooldownUntil)}`,
           )
-        : el("span", { className: "chip chip-success" }, "健康");
+        : exhausted
+          ? el(
+              "span",
+              { className: "chip chip-danger" },
+              mode === "vibe_only" ? "Vibe 已耗尽" : mode === "api_only" ? "Studio 已耗尽" : "额度已耗尽",
+            )
+          : el("span", { className: "chip chip-success" }, "可用");
 
     const bucketChip =
-      !acc.enabled || cooling
+      !acc.enabled || cooling || exhausted
         ? null
         : acc.activeBucket === "api" && mode === "vibe_then_api"
           ? el("span", { className: "chip chip-warn" }, "Studio/API")
           : acc.activeBucket === "vibe"
             ? el("span", { className: "chip chip-neutral" }, "Vibe Code")
-            : acc.activeBucket === "api"
-              ? el("span", { className: "chip chip-neutral" }, "Studio/API")
-              : el("span", { className: "chip chip-danger" }, "双额度已满");
+            : el("span", { className: "chip chip-neutral" }, "Studio/API");
 
     const inFlight = Number(acc.inFlight) || 0;
     const busy = softCap > 0 && inFlight >= softCap;
