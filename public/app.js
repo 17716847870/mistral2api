@@ -1488,6 +1488,7 @@ function renderMonitor() {
   const d = data.diagnosis || {};
   const s = data.summary || {};
   const p = data.poolHealth || {};
+  const ul = data.upstreamLimits || {};
   const w = data.workerHealth || {};
   const sev = d.severity || "neutral";
 
@@ -1526,14 +1527,24 @@ function renderMonitor() {
           .join(" · ")
       : "等待实时样本";
 
-  const utilPct = p.softCapacity > 0 ? Math.min(100, (p.inFlight / p.softCapacity) * 100) : 0;
   const rlCount = Number(s.rateLimitErrors) || 0;
+  const hasOfficialLimits = (ul.rpmReporting || 0) > 0 || (ul.tpmReporting || 0) > 0;
+  const officialPct = hasOfficialLimits ? Math.min(100, (Number(ul.maxUsedRatio) || 0) * 100) : 0;
   const poolTone =
-    d.code === "pool_bottleneck" || d.code === "pool_empty" || rlCount > 0 ? "danger" : utilPct >= 80 ? "warn" : "";
-  const poolVal =
-    p.softCapacity > 0
-      ? `并发 ${p.inFlight}/${p.softCapacity} · 429: ${rlCount}`
-      : `并发 ${p.inFlight} · 429: ${rlCount}`;
+    d.code === "pool_bottleneck" || d.code === "pool_empty" || rlCount > 0 || officialPct >= 80
+      ? "danger"
+      : officialPct >= 60
+        ? "warn"
+        : "";
+  const poolVal = hasOfficialLimits
+    ? [
+        ul.rpmReporting > 0 ? `RPM ${((ul.rpmUsedRatio || 0) * 100).toFixed(1)}%` : "",
+        ul.tpmReporting > 0 ? `TPM ${((ul.tpmUsedRatio || 0) * 100).toFixed(1)}%` : "",
+        `429: ${rlCount}`,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : `并发 ${p.inFlight || 0} (均 ${p.avgPerAccountInFlight || 0}/号) · 429: ${rlCount}`;
 
   const netP50 = s.netRttMs?.count > 0 ? s.netRttMs.p50 : 0;
   const netPct = netP50 > 0 ? Math.min(100, (netP50 / 2_000) * 100) : 0;
@@ -1552,7 +1563,7 @@ function renderMonitor() {
       netPct,
       netTone,
     ),
-    buildMonitorGauge("我们号池状态", poolVal, utilPct, poolTone),
+    buildMonitorGauge("我们号池限流水位", poolVal, officialPct, poolTone),
     buildMonitorGauge(
       "Mistral 官方耗时",
       s.upstreamKongMs?.count > 0
@@ -1619,12 +1630,12 @@ function renderMonitor() {
     el(
       "div",
       { className: "stat-tile" },
-      el("span", { className: "stat-label" }, "我们号池承载"),
-      el("span", { className: "stat-value" }, `${p.inFlight || 0} / ${p.softCapacity || "∞"}`),
+      el("span", { className: "stat-label" }, "我们号池状态"),
+      el("span", { className: "stat-value" }, `${p.inFlight || 0} 并发`),
       el(
         "span",
         { className: "hint" },
-        `${p.healthy || 0} 号可用 · ${p.coolingDown || 0} 冷却 · 账号429 ${rlCount} · 对冲救回 ${s.hedgedCount || 0} 次 (${hedgeTotalPct}%)`,
+        `均 ${p.avgPerAccountInFlight || 0}/号 · ${p.healthy || 0} 号可用 · ${p.coolingDown || 0} 冷却 · 账号429 ${rlCount} · 对冲救回 ${s.hedgedCount || 0} 次 (${hedgeTotalPct}%)`,
       ),
     ),
     el(

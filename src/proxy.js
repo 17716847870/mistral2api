@@ -620,6 +620,8 @@ async function handleNonStreamingChat({
     markFirstUpstreamDispatch(attemptStartedAt);
 
     pool.acquireAccount(account.id);
+    const accountInFlight = pool.getAccountInFlight(account.id);
+    const poolInFlight = pool.getTotalInFlight();
     try {
       let upstream;
       let headersMs = 0;
@@ -819,6 +821,8 @@ async function handleNonStreamingChat({
         accountId: account.id,
         accountName: account.name,
         outboundIp: localAddress,
+        accountInFlight,
+        poolInFlight,
         headersMs,
         upstreamKongMs,
         upstreamEnvoyMs,
@@ -1278,12 +1282,16 @@ async function handleStreamingChat({
     lastAccount = account;
 
     pool.acquireAccount(account.id);
+    const accountInFlight = pool.getAccountInFlight(account.id);
+    const poolInFlight = pool.getTotalInFlight();
 
     const legAbort = new AbortController();
     const leg = {
       account,
       bucket,
       isHedge,
+      accountInFlight,
+      poolInFlight,
       offloadedImages,
       payloadBytes,
       startedAt: Date.now(),
@@ -1474,6 +1482,8 @@ async function handleStreamingChat({
         accountId: winningLeg.account.id,
         accountName: winningLeg.account.name,
         outboundIp: winningLeg.outboundIp,
+        accountInFlight: winningLeg.accountInFlight,
+        poolInFlight: winningLeg.poolInFlight,
         ttftMs: firstTokenMs,
         winnerTtftMs: winningLeg.winnerTtftMs,
         headersMs: winningLeg.headersMs,

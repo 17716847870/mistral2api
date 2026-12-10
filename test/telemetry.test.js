@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { extractUpstreamLatencyHeaders, PerformanceMonitor } from "../src/telemetry.js";
 
-function makeMockPool({ healthy = 30, coolingDown = 0, inFlight = 10, softCap = 10, outboundIps = [] } = {}) {
+function makeMockPool({ healthy = 30, coolingDown = 0, inFlight = 10, softCap = 10, outboundIps = [], rateLimits = null } = {}) {
   const accounts = [];
   for (let i = 0; i < healthy; i += 1) {
     accounts.push({
@@ -13,6 +13,7 @@ function makeMockPool({ healthy = 30, coolingDown = 0, inFlight = 10, softCap = 
       effectiveCooldownUntil: 0,
       inFlight: i < inFlight ? Math.ceil(inFlight / Math.max(1, healthy)) : 0,
       outboundIp: outboundIps.length > 0 ? outboundIps[i % outboundIps.length] : "",
+      rateLimits,
     });
   }
   return {
@@ -114,7 +115,7 @@ describe("PerformanceMonitor telemetry & root-cause diagnosis", () => {
     assert.ok(snap.diagnosis.reasons.some((r) => r.includes("占总请求 4.0%")));
   });
 
-  it("does not false-alarm on high concurrency when latency and reliability are healthy", () => {
+  it("never false-alarms on user-configured softCap even at 240% utilization when official limits and latency are healthy", () => {
     const monitor = new PerformanceMonitor();
     const now = Date.now();
     monitor.recordWorkerHealth(1, { p99Ms: 14, maxMs: 28, at: now });
@@ -123,6 +124,8 @@ describe("PerformanceMonitor telemetry & root-cause diagnosis", () => {
         at: now - i * 1000,
         status: 200,
         stream: true,
+        accountInFlight: 12,
+        poolInFlight: 120,
         ttftMs: 1_900,
         winnerTtftMs: 1_900,
         headersMs: 1_750,
@@ -130,10 +133,18 @@ describe("PerformanceMonitor telemetry & root-cause diagnosis", () => {
         upstreamKongMs: 1_560,
       });
     }
-    const snap = monitor.getSnapshot({ window: "5m", ...makeMockPool({ healthy: 10, inFlight: 95, softCap: 10 }) });
+    const snap = monitor.getSnapshot({
+      window: "5m",
+      ...makeMockPool({
+        healthy: 10,
+        inFlight: 120,
+        softCap: 5, // 240% of user softCap!
+        rateLimits: { rpm: { limit: 1333, remaining: 1270 }, tpm: { limit: 10_000_000, remaining: 9_600_000 }, at: now },
+      }),
+    });
     assert.equal(snap.diagnosis.code, "healthy");
     assert.equal(snap.diagnosis.owner, "healthy");
-    assert.ok(snap.diagnosis.reasons.some((r) => r.includes("并发偏高")));
+    assert.ok(snap.upstreamLimits.rpmUsedRatio < 0.1);
   });
 
   it("attributes high local gateway prep or worker event loop lag to gateway_slow", () => {
@@ -159,7 +170,7 @@ describe("PerformanceMonitor telemetry & root-cause diagnosis", () => {
     assert.equal(snap.summary.gatewayPrepMs.p50, 620);
   });
 
-  it("attributes account-level 429 rate limits and pool-blocked hedges to pool_bottleneck without counting pure hedges as failover overhead", () => {
+  it("attributes account-level 429 rate limits to pool_bottleneck without counting pure hedges as failover overhead", () => {
     const monitor = new PerformanceMonitor();
     const now = Date.now();
     for (let i = 0; i < 20; i += 1) {
@@ -177,14 +188,58 @@ describe("PerformanceMonitor telemetry & root-cause diagnosis", () => {
         failureKind: i < 2 ? "rate_limit" : "",
       });
     }
-    const snap = monitor.getSnapshot({ window: "5m", ...makeMockPool({ healthy: 20, inFlight: 15, softCap: 10 }) });
+    const snap = monitor.getSnapshot({ window: "5m", ...makeMockPool({ healthy: 20, inFlight: 15, softCap: 0 }) });
     assert.equal(snap.diagnosis.code, "pool_bottleneck");
     assert.equal(snap.diagnosis.owner, "pool");
     // Pure 6s hedge rescues (failovers === 0) must not inflate failoverOverheadMs
     assert.equal(snap.summary.failoverOverheadMs.p90, 0);
   });
 
-  it("attributes saturated pool concurrency + degraded latency to pool bottleneck", () => {
+  it("detects concurrency-caused queuing empirically (low vs high accountInFlight) even when softCap is 0 (unlimited)", () => {
+    const monitor = new PerformanceMonitor();
+    const now = Date.now();
+    // 15 earlier low-concurrency samples (2/acc): fast 1.2s
+    for (let i = 0; i < 15; i += 1) {
+      monitor.record({
+        at: now - 10 * 60_000 - i * 1000,
+        status: 200,
+        stream: true,
+        accountInFlight: 2,
+        poolInFlight: 20,
+        ttftMs: 1_200,
+        winnerTtftMs: 1_200,
+        headersMs: 1_100,
+        gatewayPrepMs: 6,
+        upstreamKongMs: 920,
+        inputTokens: 15_000,
+        cacheReadTokens: 10_000,
+      });
+    }
+    // 15 recent high-concurrency samples (14/acc): slowed to 4.6s (3.83x!)
+    for (let i = 0; i < 15; i += 1) {
+      monitor.record({
+        at: now - i * 1000,
+        status: 200,
+        stream: true,
+        accountInFlight: 14,
+        poolInFlight: 140,
+        ttftMs: 4_600,
+        winnerTtftMs: 4_600,
+        headersMs: 4_400,
+        gatewayPrepMs: 8,
+        upstreamKongMs: 4_200,
+        inputTokens: 15_000,
+        cacheReadTokens: 10_000,
+      });
+    }
+    const snap = monitor.getSnapshot({ window: "5m", ...makeMockPool({ healthy: 10, inFlight: 140, softCap: 0 }) });
+    assert.equal(snap.concurrencyImpact.correlatedSlowdown, true);
+    assert.equal(snap.diagnosis.code, "pool_bottleneck");
+    assert.equal(snap.diagnosis.owner, "pool");
+    assert.match(snap.diagnosis.headline, /单号并发过高/);
+  });
+
+  it("attributes official RPM/TPM header saturation + degraded latency to pool_bottleneck independent of softCap", () => {
     const monitor = new PerformanceMonitor();
     const now = Date.now();
     for (let i = 0; i < 15; i += 1) {
@@ -192,16 +247,71 @@ describe("PerformanceMonitor telemetry & root-cause diagnosis", () => {
         at: now - i * 1000,
         status: 200,
         stream: true,
-        ttftMs: 5_000,
+        ttftMs: 4_800,
         winnerTtftMs: 4_800,
-        headersMs: 4_500,
-        gatewayPrepMs: 8,
+        headersMs: 4_600,
+        gatewayPrepMs: 7,
         upstreamKongMs: 4_400,
       });
     }
-    const snap = monitor.getSnapshot({ window: "5m", ...makeMockPool({ healthy: 10, inFlight: 95, softCap: 10 }) });
+    const snap = monitor.getSnapshot({
+      window: "5m",
+      ...makeMockPool({
+        healthy: 10,
+        inFlight: 50,
+        softCap: 0,
+        rateLimits: { rpm: { limit: 1333, remaining: 120 }, tpm: { limit: 10_000_000, remaining: 9_000_000 }, at: now },
+      }),
+    });
+    assert.ok(snap.upstreamLimits.rpmUsedRatio > 0.85);
     assert.equal(snap.diagnosis.code, "pool_bottleneck");
     assert.equal(snap.diagnosis.owner, "pool");
+  });
+
+  it("attributes flat slowness across both low and high concurrency to Mistral upstream, not our concurrency", () => {
+    const monitor = new PerformanceMonitor();
+    const now = Date.now();
+    for (let i = 0; i < 15; i += 1) {
+      monitor.record({
+        at: now - 10 * 60_000 - i * 1000,
+        status: 200,
+        stream: true,
+        accountInFlight: 2,
+        ttftMs: 4_500,
+        winnerTtftMs: 4_500,
+        headersMs: 4_300,
+        gatewayPrepMs: 6,
+        upstreamKongMs: 4_100,
+        inputTokens: 15_000,
+      });
+    }
+    for (let i = 0; i < 15; i += 1) {
+      monitor.record({
+        at: now - i * 1000,
+        status: 200,
+        stream: true,
+        accountInFlight: 14,
+        ttftMs: 4_650,
+        winnerTtftMs: 4_650,
+        headersMs: 4_450,
+        gatewayPrepMs: 7,
+        upstreamKongMs: 4_250,
+        inputTokens: 15_000,
+      });
+    }
+    const snap = monitor.getSnapshot({
+      window: "5m",
+      ...makeMockPool({
+        healthy: 10,
+        inFlight: 140,
+        softCap: 5, // Even though 280% of hand-set softCap, low & high concurrency are equally slow!
+        rateLimits: { rpm: { limit: 1333, remaining: 1270 }, tpm: { limit: 10_000_000, remaining: 9_600_000 }, at: now },
+      }),
+    });
+    assert.equal(snap.concurrencyImpact.sufficient, true);
+    assert.equal(snap.concurrencyImpact.correlatedSlowdown, false);
+    assert.equal(snap.diagnosis.code, "upstream_slow");
+    assert.equal(snap.diagnosis.owner, "upstream");
   });
 
   it("pinpoints a single degraded egress IP when another egress IP is healthy", () => {

@@ -89,6 +89,8 @@ export function normalizePerfSample(raw = {}) {
     gatewayPrepMs,
     upstreamKongMs,
     upstreamEnvoyMs,
+    accountInFlight: Math.max(0, Math.round(Number(raw.accountInFlight) || 0)),
+    poolInFlight: Math.max(0, Math.round(Number(raw.poolInFlight) || 0)),
     failovers: Math.max(0, Math.round(Number(raw.failovers) || 0)),
     hedged: Boolean(raw.hedged),
     hedgeBlockedByPool: Boolean(raw.hedgeBlockedByPool),
@@ -111,6 +113,152 @@ function inferFailureKindFromLog(status, error = "") {
   if (/timeout/i.test(error)) return "timeout";
   if (status >= 500) return "upstream_5xx";
   return "transport";
+}
+
+/**
+ * Empirically measure whether higher per-account concurrency causes queuing/slowness,
+ * completely independent of user-configured soft caps:
+ * compares same-size (<80K or <200K token) winning-leg TTFT between bottom-25%
+ * concurrency samples and top-25% concurrency samples in O(N) time.
+ */
+function analyzeConcurrencyImpact(allSamples, { currentAvgPerAccount = 0 } = {}) {
+  const collectByPromptLimit = (maxPromptTokens) => {
+    const byConc = new Map(); // integer accountInFlight -> latencyMs[]
+    let total = 0;
+    for (let i = 0; i < allSamples.length; i += 1) {
+      const s = allSamples[i];
+      if (s.status !== 200 || !s.stream || s.accountInFlight <= 0) continue;
+      const lat = s.winnerTtftMs > 0 ? s.winnerTtftMs : s.ttftMs;
+      if (lat <= 0) continue;
+      if (s.inputTokens + s.cacheReadTokens >= maxPromptTokens) continue;
+      let arr = byConc.get(s.accountInFlight);
+      if (!arr) {
+        arr = [];
+        byConc.set(s.accountInFlight, arr);
+      }
+      arr.push(lat);
+      total += 1;
+    }
+    return { byConc, total };
+  };
+
+  let tokenScope = "<80K";
+  let { byConc, total } = collectByPromptLimit(80_000);
+  if (total < 24) {
+    tokenScope = "<200K";
+    ({ byConc, total } = collectByPromptLimit(200_000));
+  }
+
+  const bucketDefs = [
+    { key: "c1_3", label: "1~3/号", min: 1, max: 3, vals: [] },
+    { key: "c4_7", label: "4~7/号", min: 4, max: 7, vals: [] },
+    { key: "c8_14", label: "8~14/号", min: 8, max: 14, vals: [] },
+    { key: "c15p", label: "≥15/号", min: 15, max: Infinity, vals: [] },
+  ];
+  for (const [conc, vals] of byConc) {
+    for (const b of bucketDefs) {
+      if (conc >= b.min && conc <= b.max) {
+        for (let i = 0; i < vals.length; i += 1) b.vals.push(vals[i]);
+        break;
+      }
+    }
+  }
+  const buckets = bucketDefs.map((b) => {
+    const st = summarizeSeries(b.vals);
+    return { key: b.key, label: b.label, count: st.count, p50: st.p50, p90: st.p90 };
+  });
+
+  if (total < 24 || byConc.size < 2) {
+    return {
+      sufficient: false,
+      tokenScope,
+      sampleCount: total,
+      buckets,
+      lowLoad: null,
+      highLoad: null,
+      spread: 0,
+      ratio: 1,
+      deltaMs: 0,
+      correlatedSlowdown: false,
+    };
+  }
+
+  const sortedConcs = [...byConc.keys()].sort((a, b) => a - b);
+  const targetSlice = Math.max(10, Math.floor(total * 0.25));
+  if (targetSlice * 2 > total) {
+    return {
+      sufficient: false,
+      tokenScope,
+      sampleCount: total,
+      buckets,
+      lowLoad: null,
+      highLoad: null,
+      spread: 0,
+      ratio: 1,
+      deltaMs: 0,
+      correlatedSlowdown: false,
+    };
+  }
+
+  const lowVals = [];
+  let lowConcSum = 0;
+  for (let i = 0; i < sortedConcs.length && lowVals.length < targetSlice; i += 1) {
+    const c = sortedConcs[i];
+    const arr = byConc.get(c);
+    const need = Math.min(arr.length, targetSlice - lowVals.length);
+    for (let j = 0; j < need; j += 1) lowVals.push(arr[j]);
+    lowConcSum += c * need;
+  }
+
+  const highVals = [];
+  let highConcSum = 0;
+  let highMinConc = sortedConcs[sortedConcs.length - 1];
+  for (let i = sortedConcs.length - 1; i >= 0 && highVals.length < targetSlice; i -= 1) {
+    const c = sortedConcs[i];
+    const arr = byConc.get(c);
+    const need = Math.min(arr.length, targetSlice - highVals.length);
+    for (let j = arr.length - need; j < arr.length; j += 1) highVals.push(arr[j]);
+    highConcSum += c * need;
+    highMinConc = c;
+  }
+
+  const lowStats = summarizeSeries(lowVals);
+  const highStats = summarizeSeries(highVals);
+  const lowAvg = Number((lowConcSum / lowVals.length).toFixed(1));
+  const highAvg = Number((highConcSum / highVals.length).toFixed(1));
+  const spread = Number((highAvg - lowAvg).toFixed(1));
+  const ratio = lowStats.p50 > 0 ? Number((highStats.p50 / lowStats.p50).toFixed(2)) : 1;
+  const deltaMs = highStats.p50 - lowStats.p50;
+
+  // Require real concurrency contrast (>= +3 concurrent/account) and meaningful latency jump
+  // (>= 1.8x AND +1.5s P50) while current pool concurrency is actually in/near that high zone.
+  const sufficient = spread >= 3;
+  const currentlyInHighZone = currentAvgPerAccount <= 0 || currentAvgPerAccount >= Math.max(2, highMinConc - 1);
+  const correlatedSlowdown =
+    sufficient &&
+    currentlyInHighZone &&
+    ratio >= 1.8 &&
+    deltaMs >= 1_500 &&
+    highStats.p50 >= 3_000;
+
+  return {
+    sufficient,
+    tokenScope,
+    sampleCount: total,
+    buckets,
+    lowLoad: { avgInFlight: lowAvg, count: lowStats.count, p50: lowStats.p50, p90: lowStats.p90 },
+    highLoad: {
+      avgInFlight: highAvg,
+      minInFlight: highMinConc,
+      count: highStats.count,
+      p50: highStats.p50,
+      p90: highStats.p90,
+    },
+    spread,
+    ratio,
+    deltaMs,
+    correlatedSlowdown,
+  };
 }
 
 /**
@@ -282,6 +430,69 @@ export class PerformanceMonitor {
     const overCapAccounts = softCap > 0 ? activeAccounts.filter((a) => (Number(a.inFlight) || 0) >= softCap).length : 0;
     const activePoolBase = healthyCount + coolingCount;
     const coolingRatio = activePoolBase > 0 ? coolingCount / activePoolBase : 0;
+    const avgPerAccountInFlight = healthyCount > 0 ? Number((totalInFlight / healthyCount).toFixed(1)) : 0;
+
+    // Aggregate official Mistral RPM/TPM rate-limit headers from active accounts (2m freshness)
+    let rpmReporting = 0;
+    let rpmLimitTotal = 0;
+    let rpmRemainingTotal = 0;
+    let rpmPeakUsedRatio = 0;
+    let rpmNearLimitAccounts = 0;
+    let tpmReporting = 0;
+    let tpmLimitTotal = 0;
+    let tpmRemainingTotal = 0;
+    let tpmPeakUsedRatio = 0;
+    let tpmNearLimitAccounts = 0;
+    for (const acc of activeAccounts) {
+      const rl = acc.rateLimits;
+      if (!rl || typeof rl !== "object") continue;
+      if (rl.at && now - rl.at > 120_000) continue;
+      if (rl.rpm && Number(rl.rpm.limit) > 0 && rl.rpm.remaining !== undefined) {
+        const limit = Number(rl.rpm.limit);
+        const rem = Math.max(0, Math.min(limit, Number(rl.rpm.remaining)));
+        const usedRatio = (limit - rem) / limit;
+        rpmReporting += 1;
+        rpmLimitTotal += limit;
+        rpmRemainingTotal += rem;
+        if (usedRatio > rpmPeakUsedRatio) rpmPeakUsedRatio = usedRatio;
+        if (usedRatio >= 0.8) rpmNearLimitAccounts += 1;
+      }
+      if (rl.tpm && Number(rl.tpm.limit) > 0 && rl.tpm.remaining !== undefined) {
+        const limit = Number(rl.tpm.limit);
+        const rem = Math.max(0, Math.min(limit, Number(rl.tpm.remaining)));
+        const usedRatio = (limit - rem) / limit;
+        tpmReporting += 1;
+        tpmLimitTotal += limit;
+        tpmRemainingTotal += rem;
+        if (usedRatio > tpmPeakUsedRatio) tpmPeakUsedRatio = usedRatio;
+        if (usedRatio >= 0.8) tpmNearLimitAccounts += 1;
+      }
+    }
+    const rpmUsedTotal = Math.max(0, rpmLimitTotal - rpmRemainingTotal);
+    const tpmUsedTotal = Math.max(0, tpmLimitTotal - tpmRemainingTotal);
+    const rpmUsedRatio = rpmLimitTotal > 0 ? rpmUsedTotal / rpmLimitTotal : 0;
+    const tpmUsedRatio = tpmLimitTotal > 0 ? tpmUsedTotal / tpmLimitTotal : 0;
+    const upstreamLimits = {
+      rpmReporting,
+      rpmLimitTotal,
+      rpmUsedTotal,
+      rpmUsedRatio,
+      rpmPeakUsedRatio,
+      rpmNearLimitAccounts,
+      tpmReporting,
+      tpmLimitTotal,
+      tpmUsedTotal,
+      tpmUsedRatio,
+      tpmPeakUsedRatio,
+      tpmNearLimitAccounts,
+      maxUsedRatio: Math.max(rpmUsedRatio, tpmUsedRatio),
+    };
+
+    // Empirical concurrency-vs-latency contrast across up to the last 1h (softCap-independent)
+    const allInHour = windowKey === "1h" ? inWindow : this.#collectWindow(now - MAX_WINDOW_MS);
+    const concurrencyImpact = analyzeConcurrencyImpact(allInHour, {
+      currentAvgPerAccount: avgPerAccountInFlight,
+    });
 
     // Filter out client-aborted 499s from error rate while still reporting them transparently
     const totalRequests = inWindow.length;
@@ -600,11 +811,14 @@ export class PerformanceMonitor {
       coolingCount,
       coolingRatio,
       totalInFlight,
+      avgPerAccountInFlight,
       softCapacity,
       poolUtilization,
       overCapAccounts,
       maxAccountInFlight,
       minAccountInFlight,
+      upstreamLimits,
+      concurrencyImpact,
       errorRate,
       hedgeRate,
       hedgeTotalRate,
@@ -668,6 +882,7 @@ export class PerformanceMonitor {
         coolingDown: coolingCount,
         quotaExhausted: exhaustedCount,
         inFlight: totalInFlight,
+        avgPerAccountInFlight,
         softCapPerAccount: softCap,
         softCapacity,
         utilization: poolUtilization,
@@ -677,6 +892,8 @@ export class PerformanceMonitor {
         routingStrategy: settings.routingStrategy || "least_busy",
         firstTokenTimeoutSec: Number(settings.firstTokenTimeoutSec ?? 30),
       },
+      upstreamLimits,
+      concurrencyImpact,
       workerHealth,
       buckets,
       contextTiers,
@@ -713,7 +930,7 @@ export class PerformanceMonitor {
         headline: "当前窗口请求太少，等待更多流量样本",
         summary: `窗口内仅 ${m.totalRequests} 条请求，当前 ${m.healthyCount} 个健康号在线、并发 ${m.totalInFlight}。`,
         reasons: [
-          `号池余量：${m.healthyCount} 个健康号${m.softCapacity > 0 ? `（软上限总并发 ${m.softCapacity}）` : ""}，冷却 ${m.coolingCount} 个。`,
+          `号池余量：${m.healthyCount} 个健康号，冷却 ${m.coolingCount} 个，当前并发 ${m.totalInFlight}。`,
           "可点右上角「探测官方延迟」立刻测试到 Mistral 官方的网络与响应速度（0 Token）。",
         ],
       };
@@ -734,9 +951,19 @@ export class PerformanceMonitor {
       }
     }
 
-    // --- Evidence-based root-cause signals (never false-alarm on high concurrency alone) ---
+    // --- Evidence-based root-cause signals (100% softCap-independent) ---
     const prepStats = m.prepStats || { count: 0, p50: 0, p90: 0 };
     const workerHealth = m.workerHealth || { workersReporting: 0, avgP99Ms: 0, maxP99Ms: 0, peakMaxMs: 0 };
+    const ul = m.upstreamLimits || {
+      rpmReporting: 0,
+      rpmUsedRatio: 0,
+      rpmNearLimitAccounts: 0,
+      tpmReporting: 0,
+      tpmUsedRatio: 0,
+      tpmNearLimitAccounts: 0,
+      maxUsedRatio: 0,
+    };
+    const ci = m.concurrencyImpact || { sufficient: false, correlatedSlowdown: false };
 
     const gatewaySlow =
       (prepStats.count >= 5 && (prepStats.p90 >= 300 || prepStats.p50 >= 150)) ||
@@ -758,17 +985,26 @@ export class PerformanceMonitor {
     const accountRateLimitRate = m.totalRequests >= 10 ? m.rateLimitErrors / m.totalRequests : 0;
     const realAccountRateLimitHigh = accountRateLimitRate >= 0.03;
     const failoverPain = m.totalRequests >= 10 && m.failoverRate >= 0.08 && m.failoverOverheadStats.p90 >= 2_500;
-    const hedgeBlockedPain = m.hedgeBlockedCount >= 2 && m.hedgeBlockedRate >= 0.05;
 
-    // High concurrency or cooling ratio only counts as a pool bottleneck when it actually causes
-    // slow responses, errors, rate limits, failover overhead, or blocks 6s hedge rescues.
-    const highPressureWithImpact =
-      ((m.softCapacity > 0 && m.poolUtilization >= 0.85) || m.coolingRatio >= 0.35) &&
-      (latencyDegraded || m.errorRate >= 0.02 || m.rateLimitErrors > 0 || m.failoverRate >= 0.05) &&
-      m.hedgeRate < 0.12;
+    // Official Mistral RPM/TPM quota saturation (from live response headers, NOT user softCap)
+    const hasOfficialLimits = ul.rpmReporting > 0 || ul.tpmReporting > 0;
+    const nearLimitRatio =
+      m.healthyCount > 0 ? Math.max(ul.rpmNearLimitAccounts, ul.tpmNearLimitAccounts) / m.healthyCount : 0;
+    const upstreamQuotaTight =
+      hasOfficialLimits &&
+      (ul.maxUsedRatio >= 0.8 || nearLimitRatio >= 0.35) &&
+      (latencyDegraded || m.errorRate >= 0.02 || m.rateLimitErrors > 0);
+
+    // Empirical concurrency-caused queuing: same-size requests got >=1.8x & +1.5s slower at high per-account concurrency
+    const concurrencyQueuing = Boolean(ci.correlatedSlowdown) && latencyDegraded;
+
+    // Severe cooling shrinkage that is actively degrading latency/errors
+    const coolingDegraded =
+      m.coolingRatio >= 0.4 &&
+      (latencyDegraded || m.errorRate >= 0.02 || m.rateLimitErrors > 0 || m.failoverRate >= 0.05);
 
     const poolBottleneck =
-      realAccountRateLimitHigh || failoverPain || hedgeBlockedPain || highPressureWithImpact;
+      realAccountRateLimitHigh || upstreamQuotaTight || concurrencyQueuing || failoverPain || coolingDegraded;
 
     const upstreamSlowSignals =
       kongHigh ||
@@ -784,6 +1020,24 @@ export class PerformanceMonitor {
         parts.push(`Worker 事件循环 P99 均值 ${workerHealth.avgP99Ms}ms（最高 ${workerHealth.maxP99Ms}ms）`);
       }
       return parts.length > 0 ? `我们网关自身极快：${parts.join("，")}。` : "";
+    };
+
+    const buildOfficialQuotaText = () => {
+      if (!hasOfficialLimits) return "";
+      const parts = [];
+      if (ul.rpmReporting > 0) parts.push(`官方 RPM 已用 ${(ul.rpmUsedRatio * 100).toFixed(1)}%`);
+      if (ul.tpmReporting > 0) parts.push(`TPM 已用 ${(ul.tpmUsedRatio * 100).toFixed(1)}%`);
+      return parts.join(" / ");
+    };
+
+    const buildConcurrencyProofNote = () => {
+      if (!ci.sufficient || !ci.lowLoad || !ci.highLoad) return "";
+      const lowTxt = `低并发(均 ${ci.lowLoad.avgInFlight}/号) ${fmtSec(ci.lowLoad.p50)}`;
+      const highTxt = `高并发(均 ${ci.highLoad.avgInFlight}/号) ${fmtSec(ci.highLoad.p50)}`;
+      if (ci.correlatedSlowdown) {
+        return `并发对照实测（同体量 ${ci.tokenScope}）：${lowTxt} → ${highTxt}（放大 ${ci.ratio}x），实锤是单号高并发引发排队。`;
+      }
+      return `并发对照实测（同体量 ${ci.tokenScope}）：${lowTxt} vs ${highTxt}（${ci.ratio}x），高并发未引起单号排队。`;
     };
 
     // 1. Local gateway process / CPU / event-loop bottleneck
@@ -810,40 +1064,40 @@ export class PerformanceMonitor {
       };
     }
 
-    // 2. Real pool bottleneck (genuine 429s, failover stalls, hedge blocked, or high load + actual degradation)
+    // 2. Real pool bottleneck (official 429s, real RPM/TPM quota exhaustion, empirical concurrency queuing, or failover pain)
     if (poolBottleneck) {
       if (realAccountRateLimitHigh) {
         reasons.push(
-          `账号级 429 限流率达 ${(accountRateLimitRate * 100).toFixed(1)}%（共 ${m.rateLimitErrors} 次），单号请求密度已触发官方限速。`,
+          `账号级 429 限流率达 ${(accountRateLimitRate * 100).toFixed(1)}%（共 ${m.rateLimitErrors} 次），单号请求密度已触达官方限速。`,
         );
+      }
+      if (upstreamQuotaTight) {
+        reasons.push(
+          `Mistral 官方限流响应头显示活跃池额度已逼近上限（${buildOfficialQuotaText()}，${Math.max(ul.rpmNearLimitAccounts, ul.tpmNearLimitAccounts)} 个号超过 80%）。`,
+        );
+      }
+      if (concurrencyQueuing) {
+        const concNote = buildConcurrencyProofNote();
+        if (concNote) reasons.push(concNote);
       }
       if (failoverPain) {
         reasons.push(
           `故障切号率达 ${(m.failoverRate * 100).toFixed(1)}%（切号白等 P90 = ${fmtSec(m.failoverOverheadStats.p90)}），请求频繁踩雷重连。`,
         );
       }
-      if (hedgeBlockedPain) {
-        reasons.push(
-          `窗口内有 ${m.hedgeBlockedCount} 条慢请求因号池没有空闲余量而被迫关闭智能对冲救回，无法及时换号。`,
-        );
+      if (coolingDegraded) {
+        reasons.push(`当前 ${m.coolingCount} 个号处于冷却（占活跃池 ${(m.coolingRatio * 100).toFixed(0)}%），可用承载力明显下降。`);
       }
-      if (highPressureWithImpact) {
-        if (m.softCapacity > 0 && m.poolUtilization >= 0.85) {
-          reasons.push(
-            `当前已变慢（首字 P50 = ${fmtSec(m.ttftStats.p50)}，P90 = ${fmtSec(m.ttftStats.p90)}），且号池并发利用率高达 ${(m.poolUtilization * 100).toFixed(0)}%（${m.totalInFlight} / ${m.softCapacity}，${m.overCapAccounts} 个号达单号上限）。`,
-          );
-        }
-        if (m.coolingRatio >= 0.35) {
-          reasons.push(`当前 ${m.coolingCount} 个号处于冷却（占活跃池 ${(m.coolingRatio * 100).toFixed(0)}%），实际可用承载力明显不足。`);
-        }
-      }
+      const headline = concurrencyQueuing
+        ? "现在偏卡，实测主要是【单号并发过高引发排队】"
+        : "现在偏卡，主要是【我们号池触发限流 / 切号拥堵】";
       return {
         code: "pool_bottleneck",
         severity: "danger",
         owner: "pool",
         ownerLabel: "我们号池卡",
-        headline: "现在偏卡，主要是【我们号池触发限流 / 切号拥堵】",
-        summary: "已经出现真实的单号限流、切号白等或容量见顶拖慢首字，建议补充健康账号或适当分流。",
+        headline,
+        summary: "已通过官方真实限流水位或低/高并发实测对照确认瓶颈在号池侧，建议补充健康账号或适当分流。",
         reasons,
       };
     }
@@ -913,9 +1167,12 @@ export class PerformanceMonitor {
     if ((upstreamSlowSignals && (latencyDegraded || m.hedgeRate >= 0.1 || m.capacity429Errors >= 3 || m.upstream5xxErrors >= 3)) || shortPromptSlow) {
       const localNote = buildLocalHealthNote();
       if (localNote) reasons.push(localNote);
+      const quotaText = buildOfficialQuotaText();
       reasons.push(
-        `我们号池无拥堵：账号级 429 为 ${m.rateLimitErrors} 次、非对冲切号损耗 P90 = ${fmtSec(m.failoverOverheadStats.p90)}（${m.healthyCount} 号可用，当前并发 ${m.totalInFlight}${m.softCapacity > 0 ? ` / ${m.softCapacity}` : ""}）。`,
+        `我们号池无拥堵：账号级 429 为 ${m.rateLimitErrors} 次、切号损耗 P90 = ${fmtSec(m.failoverOverheadStats.p90)}${quotaText ? `，${quotaText}` : ""}（${m.healthyCount} 号可用，当前并发 ${m.totalInFlight} / 均 ${m.avgPerAccountInFlight} 每号）。`,
       );
+      const concNote = buildConcurrencyProofNote();
+      if (concNote) reasons.push(concNote);
       if (m.kongStats.count >= 3) {
         reasons.push(
           `Mistral 官方自己处理就要 P50 = ${fmtSec(m.kongStats.p50)} / P90 = ${fmtSec(m.kongStats.p90)}，我们本机网络往返仅 ${fmtSec(m.netRttStats.p50)}。`,
@@ -938,12 +1195,12 @@ export class PerformanceMonitor {
         owner: "upstream",
         ownerLabel: "Mistral 官方卡",
         headline: "现在偏卡，是【Mistral 官方慢 / 偶发抽风】，不是我们卡",
-        summary: "我们网关处理、账号池和本机网络均无瓶颈，慢耗时主要出在 Mistral 官方那边。",
+        summary: "我们网关处理、账号池官方限流水位和本机网络均无瓶颈，慢耗时主要出在 Mistral 官方那边。",
         reasons,
       };
     }
 
-    // 7. All healthy! (Even if concurrency is high — fast means NOT slow!)
+    // 7. All healthy!
     reasons.push(
       `当前不卡：整体首字 P50 = ${fmtSec(m.ttftStats.p50)}，P90 = ${fmtSec(m.ttftStats.p90)}，成功率 ${((1 - m.errorRate) * 100).toFixed(1)}%。`,
     );
@@ -952,15 +1209,12 @@ export class PerformanceMonitor {
     if (m.kongStats.count >= 3) {
       reasons.push(`Mistral 官方耗时 P50 = ${fmtSec(m.kongStats.p50)}，我们本机网络往返仅 ${fmtSec(m.netRttStats.p50)}。`);
     }
-    if (m.softCapacity > 0 && m.poolUtilization >= 0.8) {
-      reasons.push(
-        `当前并发偏高（${m.totalInFlight} / ${m.softCapacity}，利用率 ${(m.poolUtilization * 100).toFixed(0)}%），但首字依然流畅、账号 429 为 ${m.rateLimitErrors} 次，留意后续余量即可。`,
-      );
-    } else {
-      reasons.push(
-        `我们号池健康：${m.healthyCount} 个健康号（${m.coolingCount} 冷却），账号 429 为 ${m.rateLimitErrors} 次，并发 ${m.totalInFlight}${m.softCapacity > 0 ? ` / ${m.softCapacity}` : ""}。`,
-      );
-    }
+    const quotaText = buildOfficialQuotaText();
+    reasons.push(
+      `我们号池健康：${m.healthyCount} 个健康号（${m.coolingCount} 冷却），当前并发 ${m.totalInFlight}（均 ${m.avgPerAccountInFlight}/号），账号 429 为 ${m.rateLimitErrors} 次${quotaText ? `，${quotaText}` : ""}。`,
+    );
+    const concNote = buildConcurrencyProofNote();
+    if (concNote) reasons.push(concNote);
     if (m.hedgedCount > 0) {
       reasons.push(
         `智能对冲（6~15s）自动救回 ${m.hedgedCount} 条官方偶发慢请求（占总请求 ${(m.hedgeTotalRate * 100).toFixed(1)}%），没让首字变深红。`,
