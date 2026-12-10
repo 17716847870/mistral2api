@@ -1,7 +1,7 @@
 import { LRUCache } from "lru-cache";
 import { discoverModelsFromAccount, RETIRED_MODEL_IDS } from "./catalogue.js";
 import { ATTRIBUTION_UA, DEFAULT_BASE_URL } from "./config.js";
-import { upstreamFetch } from "./http-client.js";
+import { resolveAccountOutboundIp, upstreamFetch } from "./http-client.js";
 
 const BILLING_SUBSCRIPTION_PATH = "billing/subscription";
 const BILLING_BUDGET_PATH = "billing/budget";
@@ -306,7 +306,7 @@ export class AccountPool {
   /**
    * Capture RPM, TPM, and standalone Retry-After headers for one account.
    */
-  captureLimits(accountId, headers, status = 200) {
+  captureLimits(accountId, headers, status = 200, { ignoreRetryAfter = false } = {}) {
     if (!accountId || !headers) return;
     const prev = this.limitsByAccount.get(accountId) ?? {
       rpm: null,
@@ -327,10 +327,9 @@ export class AccountPool {
       ["x-ratelimit-remaining-tokens-minute", "x-ratelimit-remaining-tokens", "ratelimit-remaining-tokens"],
       ["x-ratelimit-reset-tokens-minute", "x-ratelimit-reset-tokens", "ratelimit-reset-tokens"],
     );
-    // Only treat Retry-After as a rate-limit signal on HTTP 429.
-    // Cloudflare/edge 5xx responses (e.g. HTTP 520/502/503) frequently attach
-    // Retry-After: 60 even though the account is NOT rate-limited.
-    const retryAfter = status === 429 ? headerValue(headers, "retry-after") : undefined;
+    // Only treat Retry-After as a rate-limit signal on HTTP 429 (and not when
+    // ignoring cluster-level capacity congestion headers on a healthy account).
+    const retryAfter = status === 429 && !ignoreRetryAfter ? headerValue(headers, "retry-after") : undefined;
     const retryUntil = resetInstant(retryAfter);
 
     if (!rpm && !tpm && !retryUntil) return;
@@ -338,7 +337,12 @@ export class AccountPool {
     const next = {
       rpm: rpm ?? prev.rpm,
       tpm: tpm ?? prev.tpm,
-      retryUntil: status === 429 ? (retryUntil ?? prev.retryUntil) : (prev.retryUntil > Date.now() ? prev.retryUntil : 0),
+      retryUntil:
+        status === 429 && !ignoreRetryAfter
+          ? (retryUntil ?? prev.retryUntil)
+          : prev.retryUntil > Date.now()
+            ? prev.retryUntil
+            : 0,
       status,
       at: Date.now(),
     };
@@ -347,7 +351,7 @@ export class AccountPool {
     // Proactively steer traffic away from a 0-remaining account only when another
     // enabled account is available; a sole account should not self-block on header hints.
     let exhaustedReset = 0;
-    if (status === 429 || this.#enabledAccountCount() > 1) {
+    if (!ignoreRetryAfter && (status === 429 || this.#enabledAccountCount() > 1)) {
       exhaustedReset = this.#exhaustedResetAt(next);
       if (exhaustedReset > Date.now()) {
         this.store.setAccountCooldown(accountId, {
@@ -400,6 +404,7 @@ export class AccountPool {
   clearBucketCooldowns(accountId) {
     this.bucketCooldowns.delete(accountId);
     this.transientStreak.delete(accountId);
+    this.limitsByAccount.delete(accountId);
     this.#clearModelBlocksForAccount(accountId);
     this.clusterBridge?.onClearBucketCooldowns?.(accountId);
   }
@@ -447,6 +452,10 @@ export class AccountPool {
     if (!accountId) return;
     if (this.transientStreak.delete(accountId)) {
       this.clusterBridge?.onClearTransientStreak?.(accountId);
+    }
+    const limits = this.limitsByAccount.get(accountId);
+    if (limits && limits.retryUntil > 0) {
+      limits.retryUntil = 0;
     }
     // Only clear stored cooldown/error when the account actually had a stale failure,
     // avoiding an unconditional DB write on every successful 200 response.
@@ -810,12 +819,48 @@ export class AccountPool {
     accountId,
     { status = 0, headers = null, bodyText = "", transportError = "", bucket = "vibe", modelId = "" } = {},
   ) {
-    if (headers) this.captureLimits(accountId, headers, status);
     const now = Date.now();
+    const detail = (transportError || bodyText || `HTTP ${status}`).slice(0, 300);
+
+    // Detect upstream model-cluster capacity congestion BEFORE captureLimits so a
+    // Retry-After header on a healthy-quota account does not trigger a 30-60s ban avalanche.
+    let isClusterCapacityWithoutQuotaExhaustion = false;
+    if (status === 429 && this.#enabledAccountCount() > 1) {
+      const isClusterCapacity = /not enough capacity|capacity exceeded|overloaded|try again shortly/i.test(bodyText);
+      if (isClusterCapacity) {
+        const hdrRpm = headers
+          ? readLimitPair(
+              headers,
+              ["x-ratelimit-limit-req-minute", "ratelimit-limit", "x-ratelimit-limit-requests"],
+              ["x-ratelimit-remaining-req-minute", "ratelimit-remaining", "x-ratelimit-remaining-requests"],
+              ["x-ratelimit-reset-req-minute", "ratelimit-reset", "x-ratelimit-reset-requests"],
+            )
+          : null;
+        const hdrTpm = headers
+          ? readLimitPair(
+              headers,
+              ["x-ratelimit-limit-tokens-minute", "x-ratelimit-limit-tokens", "ratelimit-limit-tokens"],
+              ["x-ratelimit-remaining-tokens-minute", "x-ratelimit-remaining-tokens", "ratelimit-remaining-tokens"],
+              ["x-ratelimit-reset-tokens-minute", "x-ratelimit-reset-tokens", "ratelimit-reset-tokens"],
+            )
+          : null;
+        const cachedLimits = this.limitsByAccount.get(accountId);
+        const rpmRem = hdrRpm?.remaining ?? cachedLimits?.rpm?.remaining;
+        const tpmRem = hdrTpm?.remaining ?? cachedLimits?.tpm?.remaining;
+        const hasHealthyAccountQuota =
+          (typeof rpmRem === "number" && rpmRem > 0) || (typeof tpmRem === "number" && tpmRem > 0);
+        isClusterCapacityWithoutQuotaExhaustion = hasHealthyAccountQuota;
+      }
+    }
+
+    if (headers) {
+      this.captureLimits(accountId, headers, status, {
+        ignoreRetryAfter: isClusterCapacityWithoutQuotaExhaustion,
+      });
+    }
     const retryAfterMs = resetInstant(headerValue(headers, "retry-after"));
     const limits = this.limitsByAccount.get(accountId);
     const headerReset = this.#exhaustedResetAt(limits);
-    const detail = (transportError || bodyText || `HTTP ${status}`).slice(0, 300);
 
     // 403 tier_not_allowed: model-specific, block only (account, model) for 10 min without global lockout
     if (status === 403 && /tier_not_allowed|"code"\s*:\s*"?1910"?/i.test(bodyText)) {
@@ -828,6 +873,14 @@ export class AccountPool {
     }
 
     if (status === 429) {
+      if (isClusterCapacityWithoutQuotaExhaustion) {
+        return {
+          failover: true,
+          sameAccountBucketFailover: false,
+          reason: "429 CAPACITY_CONGESTION",
+          cooldownUntil: 0,
+        };
+      }
       const explicitUntil = Math.max(retryAfterMs || 0, headerReset || 0);
       const enabledCount = this.#enabledAccountCount();
       const fallbackMs = enabledCount > 1 ? 30_000 : 10_000;
@@ -938,10 +991,12 @@ export class AccountPool {
     if (!key) throw new Error("Account has no API key.");
     const base = (account.baseURL || DEFAULT_BASE_URL).replace(/\/+$/, "");
 
+    const localAddress = resolveAccountOutboundIp(account, this.config);
     const readEndpoint = async (subpath) => {
       try {
-        const res = await fetchJson(`${base}/${subpath}`, { authorization: `Bearer ${key}` }, 15000, account.outboundIp);
-        if (res.headers) this.captureLimits(account.id, res.headers, res.status);
+        // Do NOT feed /billing/* management endpoint headers into chat captureLimits()
+        // because management rate limits are much stricter and can falsely cool down chat accounts.
+        const res = await fetchJson(`${base}/${subpath}`, { authorization: `Bearer ${key}` }, 15000, localAddress);
         if (res.ok) return res.payload;
         return { error: `HTTP ${res.status}` };
       } catch (err) {
@@ -1102,11 +1157,13 @@ export class AccountPool {
     const account = this.store.getAccount(accountId, { includeSecrets: true });
     if (!account) throw new Error("Account not found.");
     const settings = this.store.getSettings();
-    const { discovered, servedModels } = await discoverModelsFromAccount(account, {
-      bypassRewrite: settings.bypassRewrite,
-      modelsDevUrl: this.config.modelsDevUrl,
-      onHeaders: (headers, status) => this.captureLimits(account.id, headers, status),
-    });
+    const { discovered, servedModels } = await discoverModelsFromAccount(
+      { ...account, outboundIp: resolveAccountOutboundIp(account, this.config) },
+      {
+        bypassRewrite: settings.bypassRewrite,
+        modelsDevUrl: this.config.modelsDevUrl,
+      },
+    );
     if (discovered.length > 0) this.store.upsertModels(discovered);
     const updatedAccount = this.store.updateAccountServedModels(account.id, servedModels);
     return {

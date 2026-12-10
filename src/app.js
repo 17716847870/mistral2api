@@ -95,7 +95,7 @@ function setCorsHeaders(res) {
   res.setHeader("access-control-allow-origin", "*");
   res.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
   res.setHeader("access-control-allow-headers", "Authorization, Content-Type, X-Api-Key, X-Session-Id, X-Conversation-Id");
-  res.setHeader("access-control-expose-headers", "X-Mistral-Vibe-Account, X-Mistral-Vibe-Account-Id, X-Mistral-Vibe-Bucket, X-Mistral-Vibe-Failovers, X-Mistral-Vibe-Session, X-Mistral-Vibe-Offloaded-Images");
+  res.setHeader("access-control-expose-headers", "X-Mistral-Vibe-Account, X-Mistral-Vibe-Account-Id, X-Mistral-Vibe-Bucket, X-Mistral-Vibe-Failovers, X-Mistral-Vibe-Hedged, X-Mistral-Vibe-Session, X-Mistral-Vibe-Offloaded-Images");
 }
 
 function proxyAdminRequest(req, res, target) {
@@ -152,6 +152,7 @@ export function createGatewayApp(config, options = {}) {
   const adminCache = options.adminCache ?? new AdminResponseCache();
   const adminProxyTarget = options.adminProxyTarget ?? null;
   const adminOnly = options.adminOnly === true;
+  const hedgeDelayMs = options.hedgeDelayMs;
   const internalSecret = typeof options.internalSecret === "string" ? options.internalSecret : "";
   const manageStoreLifecycle = options.manageStoreLifecycle !== false && !options.store;
 
@@ -231,8 +232,23 @@ export function createGatewayApp(config, options = {}) {
           return;
         }
         if ((pathname === "/v1/chat/completions" || pathname === "/v1/chat/completions/") && method === "POST") {
-          const body = await readJsonBody(req, config.maxBodyBytes);
-          await handleOpenAiChatCompletions(req, res, { config, store, pool, auth, body });
+          // Authenticate BEFORE buffering/parsing up to 128 MB JSON bodies
+          const authResult = auth.authenticateProxy(req);
+          if (!authResult.ok) {
+            sendJson(res, authResult.status, {
+              error: {
+                message: authResult.error,
+                type: "invalid_request_error",
+                param: null,
+                code: "invalid_api_key",
+              },
+            });
+            return;
+          }
+          let body = await readJsonBody(req, config.maxBodyBytes);
+          const proxyCtx = { config, store, pool, auth, authResult, body, hedgeDelayMs };
+          body = null;
+          await handleOpenAiChatCompletions(req, res, proxyCtx);
           return;
         }
         sendJson(res, 404, {
@@ -297,11 +313,12 @@ export function createGatewayApp(config, options = {}) {
     }
   });
 
-  // Allow long-running streaming responses & unlimited keep-alive reuse
+  // Allow long-running streaming responses while rotating Keep-Alive sockets periodically
+  // so cluster.SCHED_RR distributes traffic evenly across all workers instead of pinning.
   server.requestTimeout = 0;
   server.headersTimeout = 60_000;
   server.keepAliveTimeout = 65_000;
-  server.maxRequestsPerSocket = 0;
+  server.maxRequestsPerSocket = 200;
 
   return {
     server,

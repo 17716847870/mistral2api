@@ -17,7 +17,8 @@ ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3080 \
     DATA_DIR=/app/data \
-    WORKERS=auto
+    WORKERS=auto \
+    UV_THREADPOOL_SIZE=32
 
 EXPOSE 3080
 

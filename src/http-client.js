@@ -239,7 +239,24 @@ function createUpstreamDispatcher(localAddress = "") {
     pipelining: 1,
     connect: createUpstreamConnector(ip, family, CONNECT_TIMEOUT_MS),
   };
-  return hasProxyEnv() ? new EnvHttpProxyAgent(options) : new Agent(options);
+  if (hasProxyEnv()) {
+    return new EnvHttpProxyAgent({
+      ...options,
+      requestTls: { timeout: CONNECT_TIMEOUT_MS },
+      proxyTls: { timeout: CONNECT_TIMEOUT_MS },
+    });
+  }
+  return new Agent(options);
+}
+
+export function resolveAccountOutboundIp(account, config = null) {
+  const ip = normalizeLocalAddress(account?.outboundIp);
+  if (!ip) return "";
+  if (config && Array.isArray(config.outboundIps)) {
+    if (config.outboundIps.length === 0) return "";
+    if (!config.outboundIps.includes(ip)) return "";
+  }
+  return ip;
 }
 
 const dispatchersByIp = new Map();

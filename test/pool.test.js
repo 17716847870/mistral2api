@@ -788,4 +788,97 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
     await pool.refreshAllBudgets({ regularConcurrency: 2, exhaustedProbeStaggerMs: 0 });
     assert.equal(peak, 2);
   });
+
+  it("reassigns stale removed outbound IPs, isolates billing headers from chat cooldowns, and avoids 429 capacity avalanches", async () => {
+    const { resolveAccountOutboundIp } = await import("../src/http-client.js");
+    const http = await import("node:http");
+
+    // 1. Removing a bad IP from config.outboundIps reassigns ONLY accounts pinned to the removed IP
+    const config = loadConfig({
+      dbPath: ":memory:",
+      seedApiKey: "",
+      outboundIps: ["198.2.222.214", "198.2.210.178", "198.2.210.188"],
+    });
+    store = new GatewayStore(config);
+    const pool = new AccountPool(config, store);
+    const accs = [
+      store.createAccount({ name: "IP-1", apiKey: "k-1" }),
+      store.createAccount({ name: "IP-2", apiKey: "k-2" }),
+      store.createAccount({ name: "IP-3", apiKey: "k-3" }),
+    ];
+    const removedIp = accs[1].outboundIp;
+    const keptIp0 = accs[0].outboundIp;
+    const keptIp2 = accs[2].outboundIp;
+
+    config.outboundIps = config.outboundIps.filter((ip) => ip !== removedIp);
+    // Before migration runs, resolveAccountOutboundIp must already reject stale removed IP
+    assert.equal(resolveAccountOutboundIp({ outboundIp: removedIp }, config), "");
+    assert.equal(resolveAccountOutboundIp({ outboundIp: keptIp0 }, config), keptIp0);
+    assert.equal(resolveAccountOutboundIp({ outboundIp: keptIp0 }, { outboundIps: [] }), "");
+
+    assert.equal(store.ensureAccountOutboundIps(), 1);
+    assert.equal(store.getAccount(accs[0].id).outboundIp, keptIp0);
+    assert.equal(store.getAccount(accs[2].id).outboundIp, keptIp2);
+    assert.notEqual(store.getAccount(accs[1].id).outboundIp, removedIp);
+    assert.ok(config.outboundIps.includes(store.getAccount(accs[1].id).outboundIp));
+
+    // 2. Billing / models management endpoints returning ratelimit-remaining: 0 must NOT cool down chat accounts
+    const mgmtServer = http.createServer((req, res) => {
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "x-ratelimit-limit-req-minute": "10",
+        "x-ratelimit-remaining-req-minute": "0",
+        "retry-after": "60",
+      });
+      if (req.url === "/v1/billing/subscription") {
+        res.end(JSON.stringify({ plan_name: "Vibe Pro" }));
+      } else if (req.url === "/v1/billing/budget") {
+        res.end(JSON.stringify({ vibe_budget: { usage_percentage: 10, initial_budget: 300, currency: "USD" } }));
+      } else {
+        res.end(JSON.stringify({ data: [{ id: "deepseek-v4-1-flash-1017", capabilities: { completion_chat: true } }] }));
+      }
+    });
+    await new Promise((resolve) => mgmtServer.listen(0, "127.0.0.1", resolve));
+    const mgmtBase = `http://127.0.0.1:${mgmtServer.address().port}/v1`;
+    try {
+      const mgmtAcc = store.createAccount({ name: "MgmtTest", apiKey: "k-mgmt", baseURL: mgmtBase });
+      config.outboundIps = [];
+      await pool.refreshAccountBudget(mgmtAcc.id);
+      await pool.discoverAccountModels(mgmtAcc.id);
+      assert.equal(pool.getAccountLimits(mgmtAcc.id), null);
+      assert.equal(store.getAccount(mgmtAcc.id).cooldownUntil, 0);
+    } finally {
+      mgmtServer.close();
+    }
+
+    // 3. Upstream cluster capacity 429 when account's own RPM quota is healthy fails over without global ban
+    const capOutcome = pool.recordAccountFailure(accs[0].id, {
+      status: 429,
+      headers: {
+        "x-ratelimit-limit-req-minute": "1333",
+        "x-ratelimit-remaining-req-minute": "1250",
+        "retry-after": "30",
+      },
+      bodyText: '{"message":"Not enough capacity available for this request"}',
+      bucket: "vibe",
+    });
+    assert.equal(capOutcome.failover, true);
+    assert.equal(capOutcome.cooldownUntil, 0);
+    assert.equal(capOutcome.reason, "429 CAPACITY_CONGESTION");
+    assert.equal(store.getAccount(accs[0].id).cooldownUntil, 0);
+
+    // Whereas true per-account RPM exhaustion (remaining=0) still cools down the account
+    const realRlOutcome = pool.recordAccountFailure(accs[0].id, {
+      status: 429,
+      headers: {
+        "x-ratelimit-limit-req-minute": "1333",
+        "x-ratelimit-remaining-req-minute": "0",
+        "retry-after": "30",
+      },
+      bodyText: '{"message":"Not enough capacity available for this request"}',
+      bucket: "vibe",
+    });
+    assert.equal(realRlOutcome.failover, true);
+    assert.ok(realRlOutcome.cooldownUntil > Date.now());
+  });
 });

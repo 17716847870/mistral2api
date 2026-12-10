@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { ATTRIBUTION_UA, DEFAULT_BASE_URL, LEGAL_KEY } from "./config.js";
-import { upstreamFetch } from "./http-client.js";
+import { resolveAccountOutboundIp, upstreamFetch } from "./http-client.js";
 
 const DEFAULT_CONSOLE_BASE = "https://console.mistral.ai";
 const SIGN_IN_ATTEMPT_TTL_MS = 5 * 60 * 1000;
@@ -71,7 +71,7 @@ export class PkceManager {
         err.status = 404;
         throw err;
       }
-      outboundIp = existing.outboundIp || "";
+      outboundIp = resolveAccountOutboundIp(existing, this.pool?.config);
     } else if (typeof this.store.pickLeastUsedOutboundIp === "function") {
       outboundIp = this.store.pickLeastUsedOutboundIp();
     }

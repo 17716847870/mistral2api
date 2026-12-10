@@ -437,6 +437,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
           modelEntry: resolveModelEntry(modelId, store.listStoredModels()),
           settings,
           bucket,
+          config,
         });
         if (result.ok) pool.recordAccountSuccess(accountId);
         sendJson(res, 200, result);

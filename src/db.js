@@ -729,18 +729,20 @@ export class GatewayStore {
   }
 
   /**
-   * Permanently bind a fixed outbound IP to every account that does not yet have one.
-   * Existing accounts with a saved outbound_ip are never reassigned so each account
-   * strictly egresses from one IP across restarts and future IP pool additions.
+   * Permanently bind a fixed outbound IP to every account that does not yet have one,
+   * and automatically reassign accounts whose saved outbound IP was removed from
+   * `config.outboundIps` so dead/removed egress IPs never stay stuck in SQLite.
+   * Existing accounts with a still-valid outbound_ip are never reassigned when adding new IPs.
    */
   ensureAccountOutboundIps() {
     const ips = Array.isArray(this.config.outboundIps) ? this.config.outboundIps : [];
     if (ips.length === 0) return 0;
-    const unassigned = this.accountsPublic.filter((acc) => !acc.outboundIp);
-    if (unassigned.length === 0) return 0;
+    const allowed = new Set(ips);
+    const needsAssign = this.accountsPublic.filter((acc) => !acc.outboundIp || !allowed.has(acc.outboundIp));
+    if (needsAssign.length === 0) return 0;
 
     // Assign active (enabled & non-exhausted) accounts first so live traffic splits evenly
-    const orderedUnassigned = [...unassigned].sort((a, b) => {
+    const orderedUnassigned = [...needsAssign].sort((a, b) => {
       const rank = (acc) => (!acc.enabled ? 2 : this.#isAccountBothSnapshotsExhausted(acc) ? 1 : 0);
       return rank(a) - rank(b) || a.priority - b.priority || a.createdAt - b.createdAt;
     });
@@ -757,7 +759,7 @@ export class GatewayStore {
     }
 
     const now = Date.now();
-    const stmt = this.db.prepare("UPDATE accounts SET outbound_ip = ?, updated_at = ? WHERE id = ? AND outbound_ip = ''");
+    const stmt = this.db.prepare("UPDATE accounts SET outbound_ip = ?, updated_at = ? WHERE id = ? AND outbound_ip = ?");
     this.db.exec("BEGIN IMMEDIATE");
     try {
       for (const acc of orderedUnassigned) {
@@ -765,7 +767,7 @@ export class GatewayStore {
           (a, b) => a.active - b.active || a.enabled - b.enabled || a.total - b.total || a.index - b.index,
         )[0];
         if (!chosen) break;
-        stmt.run(chosen.ip, now, acc.id);
+        stmt.run(chosen.ip, now, acc.id, acc.outboundIp || "");
         chosen.total += 1;
         if (acc.enabled) {
           chosen.enabled += 1;
