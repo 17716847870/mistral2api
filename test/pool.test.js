@@ -409,8 +409,29 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
     const stickyBack = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017", sessionId: "sess-hot" });
     assert.equal(stickyBack.candidates[0].account.id, a1.id);
 
+    // Even when ALL accounts exceed maxConcurrentPerAccount (e.g. a1=5, a2=2, softCap=2),
+    // sticky session MUST still overflow to the less-busy account (a2) instead of locking onto a1!
+    for (let i = 0; i < 4; i += 1) pool.acquireAccount(a1.id); // a1=5
+    pool.acquireAccount(a2.id); // a2=2 (also >= softCap)
+    const highLoadOverflow = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017", sessionId: "sess-hot" });
+    assert.equal(highLoadOverflow.candidates[0].account.id, a2.id);
+
+    // When all accounts are over cap AND tied at the exact same inFlight (a1=2, a2=2), sticky session stays on a1
+    for (let i = 0; i < 3; i += 1) pool.releaseAccount(a1.id); // a1=2, a2=2
+    const tiedOverCap = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017", sessionId: "sess-hot" });
+    assert.equal(tiedOverCap.candidates[0].account.id, a1.id);
+
+    // Equal-inFlight accounts in least_busy mode rotate via rrCursor even with different budget usage %
+    store.updateAccountBudget(a1.id, { vibe: { percent: 12.14, used: 36.42, total: 300, currency: "USD" } });
+    store.updateAccountBudget(a2.id, { vibe: { percent: 15.87, used: 47.61, total: 300, currency: "USD" } });
+    const pick1 = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" }).candidates[0].account.id;
+    const pick2 = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" }).candidates[0].account.id;
+    assert.notEqual(pick1, pick2);
+
     // Clean up in-flight counters
     pool.releaseAccount(a1.id);
+    pool.releaseAccount(a1.id);
+    pool.releaseAccount(a2.id);
     pool.releaseAccount(a2.id);
     assert.equal(pool.getTotalInFlight(), 0);
   });

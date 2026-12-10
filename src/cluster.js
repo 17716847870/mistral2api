@@ -10,7 +10,7 @@ import { AccountPool } from "./pool.js";
 
 const WORKER_METRICS_FLUSH_MS = 500;
 const WORKER_METRICS_THRESHOLD = 128;
-const INFLIGHT_SYNC_MS = 200;
+const INFLIGHT_SYNC_MS = 50;
 const PIN_BATCH_MS = 100;
 const BUDGET_REFRESH_DEBOUNCE_MS = 10_000;
 const SHUTDOWN_TIMEOUT_MS = 15_000;

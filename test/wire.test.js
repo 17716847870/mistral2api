@@ -175,6 +175,49 @@ describe("Mistral wire translation & cache safety", () => {
     assert.equal(deriveSessionId({ "x-claude-code-session-id": "cc-sess-1" }, {}), "cc-sess-1");
     assert.equal(deriveSessionId({ "session-id": "hdr-sess-2" }, {}), "hdr-sess-2");
     assert.equal(deriveSessionId({ "x-session-affinity": "aff-sess-3" }, {}), "aff-sess-3");
+
+    // Avoids colliding when unrelated agent conversations share >10 KB of system + <system-reminder> prefix
+    const sharedSystem = `You are a coding agent.\n${"Rule line with detailed instructions.\n".repeat(400)}`;
+    const sharedReminder = `<system-reminder>\n${"Static workspace rules and boilerplate context.\n".repeat(300)}</system-reminder>`;
+    const convA = deriveSessionId({}, {
+      messages: [
+        { role: "system", content: sharedSystem },
+        { role: "user", content: [{ type: "text", text: sharedReminder }, { type: "text", text: "Fix login bug in auth.ts" }] },
+      ],
+    });
+    const convB = deriveSessionId({}, {
+      messages: [
+        { role: "system", content: sharedSystem },
+        { role: "user", content: [{ type: "text", text: sharedReminder }, { type: "text", text: "Add pagination to orders table" }] },
+      ],
+    });
+    assert.notEqual(convA, convB);
+
+    // Avoids colliding on turns 2..N even when turn 1 had an identical user prompt, and stays stable across turns 2..N
+    const parallelRun1Turn2 = [
+      { role: "system", content: sharedSystem },
+      { role: "user", content: `${sharedReminder}\nRun project audit` },
+      { role: "assistant", content: "", tool_calls: [{ id: "call_run1_a", type: "function", function: { name: "ls", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "call_run1_a", content: "src/ package.json" },
+    ];
+    const parallelRun2Turn2 = [
+      { role: "system", content: sharedSystem },
+      { role: "user", content: `${sharedReminder}\nRun project audit` },
+      { role: "assistant", content: "", tool_calls: [{ id: "call_run2_b", type: "function", function: { name: "ls", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "call_run2_b", content: "app/ Cargo.toml" },
+    ];
+    const sidRun1Turn2 = deriveSessionId({}, { messages: parallelRun1Turn2 });
+    const sidRun2Turn2 = deriveSessionId({}, { messages: parallelRun2Turn2 });
+    assert.notEqual(sidRun1Turn2, sidRun2Turn2);
+
+    const parallelRun1Turn5 = [
+      ...parallelRun1Turn2,
+      { role: "assistant", content: "Audit step 2" },
+      { role: "user", content: "Continue" },
+      { role: "assistant", content: "Audit step 3" },
+      { role: "user", content: "Wrap up" },
+    ];
+    assert.equal(deriveSessionId({}, { messages: parallelRun1Turn5 }), sidRun1Turn2);
   });
 
   it("parses multi-format batch account lines cleanly", () => {

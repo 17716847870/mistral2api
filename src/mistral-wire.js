@@ -30,10 +30,118 @@ export function shortToolId(original, attempt = 0, serial = undefined) {
   return `c${body}`.slice(0, 9);
 }
 
+const HASH_SEGMENT_HALF_LIMIT = 32_768;
+const HASH_SEGMENT_FULL_LIMIT = HASH_SEGMENT_HALF_LIMIT * 2;
+
+function updateBoundedHash(hash, text) {
+  if (typeof text !== "string" || text.length === 0) return false;
+  if (text.length <= HASH_SEGMENT_FULL_LIMIT) {
+    hash.update(text);
+  } else {
+    hash.update(text.slice(0, HASH_SEGMENT_HALF_LIMIT));
+    hash.update(`:len=${text.length}:`);
+    hash.update(text.slice(-HASH_SEGMENT_HALF_LIMIT));
+  }
+  return true;
+}
+
+function updateContentSeed(hash, content, depth = 0) {
+  if (depth > 8 || content === null || content === undefined) return false;
+  if (typeof content === "string") {
+    return updateBoundedHash(hash, content);
+  }
+  if (typeof content === "number" || typeof content === "boolean") {
+    return updateBoundedHash(hash, String(content));
+  }
+  if (Array.isArray(content)) {
+    let seeded = false;
+    for (const part of content) {
+      if (updateContentSeed(hash, part, depth + 1)) {
+        hash.update("\n");
+        seeded = true;
+      }
+    }
+    return seeded;
+  }
+  if (typeof content !== "object") return false;
+
+  if (typeof content.text === "string" && content.text.length > 0) {
+    return updateBoundedHash(hash, content.text);
+  }
+  if (content.type === "image_url") {
+    const url = typeof content.image_url === "string" ? content.image_url : content.image_url?.url;
+    if (typeof url === "string" && url.length > 0) {
+      hash.update("img:");
+      return updateBoundedHash(hash, url);
+    }
+  }
+  if (content.type === "image") {
+    const src = typeof content.url === "string" ? content.url : content.source?.data;
+    if (typeof src === "string" && src.length > 0) {
+      hash.update("img:");
+      return updateBoundedHash(hash, src);
+    }
+  }
+  if (content.content !== undefined && updateContentSeed(hash, content.content, depth + 1)) {
+    return true;
+  }
+  if (content.output !== undefined && updateContentSeed(hash, content.output, depth + 1)) {
+    return true;
+  }
+  if (content.json !== undefined) {
+    try {
+      return updateBoundedHash(hash, JSON.stringify(content.json));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function updateMessageSeed(hash, msg) {
+  if (!msg || typeof msg !== "object") return false;
+  const role = String(msg.role ?? "");
+  let msgSeeded = false;
+  hash.update(`role:${role}\n`);
+
+  if (updateContentSeed(hash, msg.content)) {
+    hash.update("\n");
+    msgSeeded = true;
+  }
+  if (typeof msg.reasoning_content === "string" && updateBoundedHash(hash, msg.reasoning_content)) {
+    hash.update("\n");
+    msgSeeded = true;
+  } else if (typeof msg.reasoning === "string" && updateBoundedHash(hash, msg.reasoning)) {
+    hash.update("\n");
+    msgSeeded = true;
+  }
+  if (typeof msg.tool_call_id === "string" && msg.tool_call_id.length > 0) {
+    hash.update(`tcid:${msg.tool_call_id}\n`);
+    msgSeeded = true;
+  }
+  if (Array.isArray(msg.tool_calls)) {
+    for (const tc of msg.tool_calls) {
+      if (!tc || typeof tc !== "object") continue;
+      const id = typeof tc.id === "string" ? tc.id : "";
+      const name = typeof tc.function?.name === "string" ? tc.function.name : "";
+      const args = typeof tc.function?.arguments === "string" ? tc.function.arguments : "";
+      if (id || name || args) {
+        hash.update(`tc:${id}:${name}:`);
+        updateBoundedHash(hash, args);
+        hash.update("\n");
+        msgSeeded = true;
+      }
+    }
+  }
+  return msgSeeded;
+}
+
 /**
  * Derive a stable session id for sticky routing (`x-affinity`) and account affinity.
- * Uses explicit client headers / metadata first; falls back to hashing the initial
- * conversation seed so stateless OpenAI clients still benefit from prompt cache hits.
+ * Uses explicit client headers / metadata first; falls back to hashing the full opening
+ * conversation anchor (leading system/developer prompts + full first user message + first
+ * assistant reply and its immediate follow-up turn when present) so long `<system-reminder>`
+ * wrappers never collide across unrelated users while multi-turn sessions stay sticky.
  */
 export function deriveSessionId(headers = {}, body = {}) {
   const candidates = [
@@ -63,15 +171,30 @@ export function deriveSessionId(headers = {}, body = {}) {
   if (messages.length === 0) return "";
   const hash = createHash("sha256");
   let seeded = false;
-  for (const msg of messages.slice(0, 3)) {
+  let seenFirstUser = false;
+  let seenFirstAssistantAfterUser = false;
+
+  for (const msg of messages) {
     if (!msg || typeof msg !== "object") continue;
     const role = String(msg.role ?? "");
-    const text = extractPlainText(msg.content).slice(0, 512);
-    if (text.length > 0) {
-      hash.update(`${role}:${text}\n`);
+    if (updateMessageSeed(hash, msg)) {
       seeded = true;
     }
-    if (role === "user") break;
+    if (!seenFirstUser) {
+      if (role === "user") {
+        seenFirstUser = true;
+      }
+      continue;
+    }
+    if (!seenFirstAssistantAfterUser) {
+      if (role === "assistant") {
+        seenFirstAssistantAfterUser = true;
+      }
+      continue;
+    }
+    // Anchor right after the message immediately following the first assistant reply
+    // (e.g. tool result or turn-2 user prompt), which stays immutable for turns 2..N.
+    break;
   }
   return seeded ? `auto-${hash.digest("hex").slice(0, 16)}` : "";
 }

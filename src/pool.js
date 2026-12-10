@@ -569,35 +569,42 @@ export class AccountPool {
       return typeof meter?.percent === "number" ? meter.percent : 50;
     };
 
-    const rrOffset =
-      settings.routingStrategy === "round_robin" || settings.routingStrategy === "least_busy"
-        ? this.rrCursor
-        : 0;
-    if (settings.routingStrategy === "round_robin" || settings.routingStrategy === "least_busy") {
+    const softCap = Number.isFinite(settings.maxConcurrentPerAccount) ? settings.maxConcurrentPerAccount : 0;
+    const usesRrTieBreak =
+      settings.routingStrategy === "round_robin" ||
+      settings.routingStrategy === "least_busy" ||
+      softCap > 0;
+    const rrOffset = usesRrTieBreak ? this.rrCursor : 0;
+    if (usesRrTieBreak) {
       this.rrCursor = (this.rrCursor + 1) % 1_000_000;
     }
 
-    const softCap = Number.isFinite(settings.maxConcurrentPerAccount) ? settings.maxConcurrentPerAccount : 0;
     const inFlightOf = (acc) => this.getAccountInFlight(acc.id);
     const isOverCap = (acc) => softCap > 0 && inFlightOf(acc) >= softCap;
     const usagePctOf = (entry) => usagePctFor(entry.account, entry.primaryBucket);
 
-    const sortWithinTier = (group) => {
+    const sortByLeastBusyRr = (group) => {
       if (group.length <= 1) return [...group];
       const copy = [...group];
+      copy.sort((a, b) => a.account.priority - b.account.priority || a.account.createdAt - b.account.createdAt);
+      const offset = rrOffset % copy.length;
+      const rotated = [...copy.slice(offset), ...copy.slice(0, offset)];
+      const rank = new Map(rotated.map((entry, idx) => [entry.account.id, idx]));
+      return rotated.sort(
+        (a, b) =>
+          inFlightOf(a.account) - inFlightOf(b.account) ||
+          a.account.priority - b.account.priority ||
+          (rank.get(a.account.id) ?? 0) - (rank.get(b.account.id) ?? 0) ||
+          usagePctOf(a) - usagePctOf(b),
+      );
+    };
+
+    const sortWithinTier = (group) => {
+      if (group.length <= 1) return [...group];
       if (settings.routingStrategy === "least_busy") {
-        copy.sort((a, b) => a.account.priority - b.account.priority || a.account.createdAt - b.account.createdAt);
-        const offset = rrOffset % copy.length;
-        const rotated = [...copy.slice(offset), ...copy.slice(0, offset)];
-        const rank = new Map(rotated.map((entry, idx) => [entry.account.id, idx]));
-        return rotated.sort(
-          (a, b) =>
-            inFlightOf(a.account) - inFlightOf(b.account) ||
-            a.account.priority - b.account.priority ||
-            usagePctOf(a) - usagePctOf(b) ||
-            (rank.get(a.account.id) ?? 0) - (rank.get(b.account.id) ?? 0),
-        );
+        return sortByLeastBusyRr(group);
       }
+      const copy = [...group];
       if (settings.routingStrategy === "round_robin") {
         copy.sort((a, b) => a.account.priority - b.account.priority || a.account.createdAt - b.account.createdAt);
         const offset = rrOffset % copy.length;
@@ -623,14 +630,7 @@ export class AccountPool {
       if (group.length <= 1) return [...group];
       if (softCap <= 0) return sortWithinTier(group);
       const underCap = group.filter((entry) => !isOverCap(entry.account));
-      const overCap = group
-        .filter((entry) => isOverCap(entry.account))
-        .sort(
-          (a, b) =>
-            inFlightOf(a.account) - inFlightOf(b.account) ||
-            a.account.priority - b.account.priority ||
-            usagePctOf(a) - usagePctOf(b),
-        );
+      const overCap = sortByLeastBusyRr(group.filter((entry) => isOverCap(entry.account)));
       return [...sortWithinTier(underCap), ...overCap];
     };
 
@@ -674,12 +674,13 @@ export class AccountPool {
       const idx = preferred.findIndex((entry) => entry.account.id === pinnedId);
       if (idx > 0) {
         const pinnedEntry = preferred[idx];
-        const hasUnderCapAlternative = preferred.some(
-          (entry) => entry.account.id !== pinnedId && !isOverCap(entry.account),
+        const pinnedInFlight = inFlightOf(pinnedEntry.account);
+        const hasLessBusyAlternative = preferred.some(
+          (entry) => entry.account.id !== pinnedId && inFlightOf(entry.account) < pinnedInFlight,
         );
         // Keep sticky session pinned for cache hits unless the pinned account has hit its
-        // soft concurrency cap and a less-busy healthy account is available to absorb overflow.
-        if (!isOverCap(pinnedEntry.account) || !hasUnderCapAlternative) {
+        // soft concurrency cap and a strictly less-busy healthy account can absorb overflow.
+        if (!isOverCap(pinnedEntry.account) || !hasLessBusyAlternative) {
           preferred.splice(idx, 1);
           preferred.unshift(pinnedEntry);
         }
