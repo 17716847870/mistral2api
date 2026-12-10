@@ -1624,7 +1624,7 @@ function renderMonitor() {
       el(
         "span",
         { className: "hint" },
-        `${p.healthy || 0} 号可用 · ${p.coolingDown || 0} 冷却 · 账号429 ${rlCount} · 6s 对冲救回 ${s.hedgedCount || 0} 次 (${hedgeTotalPct}%)`,
+        `${p.healthy || 0} 号可用 · ${p.coolingDown || 0} 冷却 · 账号429 ${rlCount} · 对冲救回 ${s.hedgedCount || 0} 次 (${hedgeTotalPct}%)`,
       ),
     ),
     el(

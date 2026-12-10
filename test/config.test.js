@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { DEFAULT_GATEWAY_SETTINGS, loadConfig, normalizeGatewaySettings, parseOutboundIps, parseWorkers } from "../src/config.js";
-import { isStatelessShortProbe, resolveAttemptTimeoutMs } from "../src/proxy.js";
+import { isStatelessShortProbe, resolveAttemptTimeoutMs, resolveStreamHedgePolicy } from "../src/proxy.js";
 
 describe("cluster worker count parsing", () => {
   it("resolves auto, single, and explicit worker counts safely", () => {
@@ -66,6 +66,16 @@ describe("gateway timeout settings", () => {
       resolveAttemptTimeoutMs({ firstTokenTimeoutSec: 8 }, true, { hasMoreCandidates: true, payloadBytes: 100_000 }),
       8_000,
     );
+  });
+
+  it("scales streaming hedge delay and max legs by payload size to save quota on large contexts", () => {
+    assert.deepEqual(resolveStreamHedgePolicy(50_000), { delayMs: 6_000, maxLegs: 3 });
+    assert.deepEqual(resolveStreamHedgePolicy(320_000), { delayMs: 6_000, maxLegs: 3 });
+    assert.deepEqual(resolveStreamHedgePolicy(320_001), { delayMs: 10_000, maxLegs: 2 });
+    assert.deepEqual(resolveStreamHedgePolicy(900_000), { delayMs: 10_000, maxLegs: 2 });
+    assert.deepEqual(resolveStreamHedgePolicy(1_000_001), { delayMs: 15_000, maxLegs: 2 });
+    assert.deepEqual(resolveStreamHedgePolicy(5_000_000), { delayMs: 15_000, maxLegs: 2 });
+    assert.deepEqual(resolveStreamHedgePolicy(50_000, { baseDelayMs: 0 }), { delayMs: 0, maxLegs: 1 });
   });
 
   it("identifies stateless short single-turn probes without skipping real sessions", () => {

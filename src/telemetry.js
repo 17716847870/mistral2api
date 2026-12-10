@@ -824,7 +824,7 @@ export class PerformanceMonitor {
       }
       if (hedgeBlockedPain) {
         reasons.push(
-          `窗口内有 ${m.hedgeBlockedCount} 条慢请求因号池没有空闲余量而被迫关闭 6s 对冲救回，无法及时换号。`,
+          `窗口内有 ${m.hedgeBlockedCount} 条慢请求因号池没有空闲余量而被迫关闭智能对冲救回，无法及时换号。`,
         );
       }
       if (highPressureWithImpact) {
@@ -895,7 +895,7 @@ export class PerformanceMonitor {
       if (localNote) reasons.push(localNote);
       if (m.hedgedCount > 0) {
         reasons.push(
-          `6s 智能对冲自动救回 ${m.hedgedCount} 条偶发慢请求（占总请求 ${(m.hedgeTotalRate * 100).toFixed(1)}%），没让首字变深红。`,
+          `智能对冲（6~15s）自动救回 ${m.hedgedCount} 条偶发慢请求（占总请求 ${(m.hedgeTotalRate * 100).toFixed(1)}%），没让首字变深红。`,
         );
       }
       return {
@@ -923,7 +923,7 @@ export class PerformanceMonitor {
       }
       if (m.hedgedCount > 0) {
         reasons.push(
-          `窗口内 6s 对冲救回 ${m.hedgedCount} 条官方卡死请求（占总请求 ${(m.hedgeTotalRate * 100).toFixed(1)}%）。`,
+          `窗口内智能对冲（6~15s）救回 ${m.hedgedCount} 条官方卡死请求（占总请求 ${(m.hedgeTotalRate * 100).toFixed(1)}%）。`,
         );
       }
       if (m.capacity429Errors > 0 || m.upstream5xxErrors > 0) {
@@ -963,7 +963,7 @@ export class PerformanceMonitor {
     }
     if (m.hedgedCount > 0) {
       reasons.push(
-        `6s 智能对冲自动救回 ${m.hedgedCount} 条官方偶发慢请求（占总请求 ${(m.hedgeTotalRate * 100).toFixed(1)}%），没让首字变深红。`,
+        `智能对冲（6~15s）自动救回 ${m.hedgedCount} 条官方偶发慢请求（占总请求 ${(m.hedgeTotalRate * 100).toFixed(1)}%），没让首字变深红。`,
       );
     }
 

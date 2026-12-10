@@ -165,6 +165,31 @@ export function resolveAttemptTimeoutMs(
   return Math.min(baseMs, fastCapMs);
 }
 
+/**
+ * Resolve payload-aware streaming hedge policy to balance tail-latency rescue
+ * with input-token quota efficiency:
+ * - Regular payloads (<= 320 KB, ~< 80K tokens): 6s delay, up to 3 parallel legs
+ * - Medium-large payloads (320 KB - 1 MB, ~80K-250K tokens): 10s delay, max 2 legs
+ * - Very large payloads (> 1 MB, ~> 250K tokens / multi-image): 15s delay, max 2 legs
+ */
+export function resolveStreamHedgePolicy(
+  payloadBytes = 0,
+  { baseDelayMs = DEFAULT_STREAM_HEDGE_DELAY_MS } = {},
+) {
+  const base = Number.isFinite(Number(baseDelayMs)) ? Math.max(0, Number(baseDelayMs)) : DEFAULT_STREAM_HEDGE_DELAY_MS;
+  if (base === 0) {
+    return { delayMs: 0, maxLegs: 1 };
+  }
+  const bytes = Number.isFinite(Number(payloadBytes)) ? Math.max(0, Number(payloadBytes)) : 0;
+  if (bytes > 1_000_000) {
+    return { delayMs: Math.max(base, 15_000), maxLegs: 2 };
+  }
+  if (bytes > 320_000) {
+    return { delayMs: Math.max(base, 10_000), maxLegs: 2 };
+  }
+  return { delayMs: base, maxLegs: MAX_STREAM_HEDGE_LEGS };
+}
+
 function sendOpenAiError(res, status, message, { type = "api_error", code = null, headers = {} } = {}) {
   if (res.writableEnded) return;
   res.writeHead(status, {
@@ -879,10 +904,11 @@ async function handleStreamingChat({
   payloadFor,
   releaseRequestPayloads,
 }) {
-  const effectiveHedgeDelayMs =
-    hedgeDelayMs !== undefined ? Math.max(0, Number(hedgeDelayMs) || 0) : DEFAULT_STREAM_HEDGE_DELAY_MS;
   const baseTimeoutMs = resolveBaseTimeoutMs(settings, true);
-  const hedgingAllowed =
+  let effectiveHedgeDelayMs =
+    hedgeDelayMs !== undefined ? Math.max(0, Number(hedgeDelayMs) || 0) : DEFAULT_STREAM_HEDGE_DELAY_MS;
+  let effectiveMaxHedgeLegs = MAX_STREAM_HEDGE_LEGS;
+  let hedgingAllowed =
     effectiveHedgeDelayMs > 0 &&
     attemptLimit > 1 &&
     (baseTimeoutMs === 0 || baseTimeoutMs > effectiveHedgeDelayMs);
@@ -942,12 +968,12 @@ async function handleStreamingChat({
     clearHedgeTimer();
     if (!hedgingAllowed || settled || winner || fatalClientError || clientAbort.signal.aborted) return;
     if (attemptsLaunched >= attemptLimit) return;
-    if (activeLegs.size >= MAX_STREAM_HEDGE_LEGS || activeLegs.size === 0) return;
+    if (activeLegs.size >= effectiveMaxHedgeLegs || activeLegs.size === 0) return;
 
     hedgeTimer = setTimeout(() => {
       hedgeTimer = null;
       if (settled || winner || fatalClientError || clientAbort.signal.aborted) return;
-      if (attemptsLaunched >= attemptLimit || activeLegs.size >= MAX_STREAM_HEDGE_LEGS) return;
+      if (attemptsLaunched >= attemptLimit || activeLegs.size >= effectiveMaxHedgeLegs) return;
 
       // Only spawn a parallel hedge leg when an unused healthy account has under-cap headroom.
       const { candidate: hedgeCandidate, hasMoreAfter } = pickNextCandidate({ requireUnderCap: true });
@@ -1022,7 +1048,7 @@ async function handleStreamingChat({
 
     // Another leg is already racing; count this failover and backfill if a leg has waited >= hedge delay.
     failovers += 1;
-    if (hedgingAllowed && attemptsLaunched < attemptLimit && activeLegs.size < MAX_STREAM_HEDGE_LEGS) {
+    if (hedgingAllowed && attemptsLaunched < attemptLimit && activeLegs.size < effectiveMaxHedgeLegs) {
       let oldestStart = Infinity;
       for (const activeLeg of activeLegs) {
         if (activeLeg.startedAt < oldestStart) oldestStart = activeLeg.startedAt;
@@ -1328,6 +1354,16 @@ async function handleStreamingChat({
   try {
     const { candidate: firstCandidate, hasMoreAfter } = pickNextCandidate({ requireUnderCap: false });
     if (firstCandidate) {
+      if (hedgeDelayMs === undefined) {
+        const { payloadBytes: firstPayloadBytes } = payloadFor(firstCandidate.bucket);
+        const policy = resolveStreamHedgePolicy(firstPayloadBytes);
+        effectiveHedgeDelayMs = policy.delayMs;
+        effectiveMaxHedgeLegs = policy.maxLegs;
+        hedgingAllowed =
+          effectiveHedgeDelayMs > 0 &&
+          attemptLimit > 1 &&
+          (baseTimeoutMs === 0 || baseTimeoutMs > effectiveHedgeDelayMs);
+      }
       launchLeg(firstCandidate, { isHedge: false, hasMoreAfter });
       scheduleNextHedge();
       await raceDone;
