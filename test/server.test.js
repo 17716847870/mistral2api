@@ -124,10 +124,13 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
           return;
         }
 
-        // Simulate a streaming account that sends HTTP 200 headers but hangs before emitting token #1
+        // Simulate a streaming account that sends HTTP 200 + an empty leading role chunk, then hangs before token #1
         if (mockState.stallStreamKey && key === mockState.stallStreamKey && jsonBody.stream) {
           res.writeHead(200, { "content-type": "text/event-stream" });
           res.flushHeaders();
+          res.write(
+            'data: {"id":"chatcmpl-stall","object":"chat.completion.chunk","model":"deepseek-v4-1-flash-1017","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}\n\n',
+          );
           const timer = setTimeout(() => {
             if (!res.writableEnded) res.end();
           }, 15_000);

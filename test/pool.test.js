@@ -713,4 +713,79 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
       server.close();
     }
   });
+
+  it("demotes poison-pill accounts in smart mode, blocks 403 tier_not_allowed per model, syncs transient streaks, and bounds regular budget refresh concurrency", async () => {
+    const { store, pool } = setupPool();
+    store.updateSettings({ routingStrategy: "smart", stickySession: false });
+    const a1 = store.createAccount({ name: "PoisonAcc", apiKey: "key-1", priority: 10 });
+    const a2 = store.createAccount({ name: "HealthyAcc", apiKey: "key-2", priority: 10 });
+    const a3 = store.createAccount({ name: "ZeroStudioAcc", apiKey: "key-3", priority: 10 });
+
+    store.updateAccountBudget(a1.id, { vibe: { percent: 0, used: 0, total: 300, currency: "USD" } });
+    store.updateAccountBudget(a2.id, { vibe: { percent: 40, used: 120, total: 300, currency: "USD" } });
+    // Vibe exhausted + zero Studio allocation (total: 0) -> must be treated as api-exhausted
+    store.updateAccountBudget(a3.id, {
+      vibe: { percent: 100, used: 300, total: 300, currency: "USD" },
+      apiMeter: { percent: 0, used: 0, total: 0, currency: "USD" },
+    });
+
+    // Zero-Studio account is skipped completely once Vibe is exhausted
+    const initial = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" });
+    assert.equal(initial.candidates.some((c) => c.account.id === a3.id), false);
+    assert.equal(initial.candidates[0].account.id, a1.id);
+
+    // In smart mode, acquiring a1 shifts next concurrent request to idle a2 instead of hammering a1
+    pool.acquireAccount(a1.id);
+    assert.equal(pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" }).candidates[0].account.id, a2.id);
+    pool.releaseAccount(a1.id);
+
+    // One transient failure immediately demotes a1 behind clean a2 even though a1 has 0% usage!
+    pool.recordAccountFailure(a1.id, { status: 0, transportError: "first-token timeout" });
+    assert.equal(pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" }).candidates[0].account.id, a2.id);
+
+    // Remote transient failures across workers accumulate to trigger global cooldown on 3rd strike
+    pool.applyRemoteTransientFailure(a1.id, { reason: "TRANSPORT", detail: "timeout-2", triggerCooldown: true });
+    assert.equal(store.getAccount(a1.id).cooldownUntil, 0);
+    const cd = pool.applyRemoteTransientFailure(a1.id, { reason: "TRANSPORT", detail: "timeout-3", triggerCooldown: true });
+    assert.ok(cd > Date.now());
+    assert.ok(store.getAccount(a1.id).cooldownUntil > Date.now());
+    pool.recordAccountSuccess(a1.id);
+
+    // 403 tier_not_allowed blocks ONLY (a1, blocked-model) without locking a1 out of other models
+    const tierOutcome = pool.recordAccountFailure(a1.id, {
+      status: 403,
+      bodyText: '{"type":"tier_not_allowed","code":"1910"}',
+      modelId: "pro-only-model",
+    });
+    assert.equal(tierOutcome.cooldownUntil, 0);
+    assert.equal(pool.selectCandidates({ modelId: "pro-only-model" }).candidates.some((c) => c.account.id === a1.id), false);
+    assert.equal(pool.selectCandidates({ modelId: "other-model" }).candidates[0].account.id, a1.id);
+
+    // 402 on vibe bucket when api bucket is already snapshot-exhausted must NOT attempt same-account api fallback
+    store.updateAccountBudget(a2.id, {
+      vibe: { percent: 50, used: 150, total: 300, currency: "USD" },
+      apiMeter: { percent: 100, used: 30, total: 30, currency: "USD" },
+    });
+    const out402 = pool.recordAccountFailure(a2.id, { status: 402, bodyText: "vibe exhausted", bucket: "vibe" });
+    assert.equal(out402.sameAccountBucketFailover, false);
+    assert.ok(store.getAccount(a2.id).cooldownUntil > Date.now());
+    store.clearAccountCooldown(a2.id);
+
+    // Bounded concurrency for refreshAllBudgets regular accounts
+    for (let i = 0; i < 6; i += 1) {
+      const extra = store.createAccount({ name: `Conc-${i}`, apiKey: `key-c-${i}` });
+      store.updateAccountBudget(extra.id, { vibe: { percent: 10, used: 30, total: 300, currency: "USD" } });
+    }
+    let active = 0;
+    let peak = 0;
+    pool.refreshAccountBudget = async (id) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      active -= 1;
+      return store.getAccount(id);
+    };
+    await pool.refreshAllBudgets({ regularConcurrency: 2, exhaustedProbeStaggerMs: 0 });
+    assert.equal(peak, 2);
+  });
 });

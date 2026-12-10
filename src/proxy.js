@@ -23,8 +23,18 @@ function formatFetchError(err) {
   return extra ? `${base} (${extra})` : base;
 }
 
-/** Resolve the timeout for the current upstream attempt phase. */
-export function resolveAttemptTimeoutMs(settings = {}, isStream = false) {
+/**
+ * Resolve the timeout for the current upstream attempt phase.
+ * For streaming requests with remaining failover candidates, applies an adaptive
+ * payload-aware fast-failover cap so silent upstream hangs switch accounts in 12-40s
+ * instead of stalling a full 60s, while preserving the full configured timeout on the
+ * final fallback attempt so legitimate large cold-prefill prompts never false-502.
+ */
+export function resolveAttemptTimeoutMs(
+  settings = {},
+  isStream = false,
+  { hasMoreCandidates = false, payloadBytes = 0 } = {},
+) {
   const fallback = isStream
     ? DEFAULT_GATEWAY_SETTINGS.firstTokenTimeoutSec
     : DEFAULT_GATEWAY_SETTINGS.nonStreamHeadersTimeoutSec;
@@ -34,7 +44,16 @@ export function resolveAttemptTimeoutMs(settings = {}, isStream = false) {
     raw === undefined || raw === null || raw === "" || !Number.isFinite(value)
       ? fallback
       : Math.max(0, Math.round(value));
-  return seconds > 0 ? seconds * 1_000 : 0;
+  const baseMs = seconds > 0 ? seconds * 1_000 : 0;
+  if (!isStream || !hasMoreCandidates || baseMs <= 12_000) {
+    return baseMs;
+  }
+  const bytes = Number.isFinite(Number(payloadBytes)) ? Math.max(0, Number(payloadBytes)) : 0;
+  let fastCapMs = 12_000;
+  if (bytes > 2_000_000) fastCapMs = 40_000;
+  else if (bytes > 1_000_000) fastCapMs = 30_000;
+  else if (bytes > 320_000) fastCapMs = 20_000;
+  return Math.min(baseMs, fastCapMs);
 }
 
 function sendOpenAiError(res, status, message, { type = "api_error", code = null, headers = {} } = {}) {
@@ -246,7 +265,10 @@ export async function handleOpenAiChatCompletions(req, res, { store, pool, auth,
         ...affinityHeader(baseURL, sessionId, settings.sendAffinity),
       };
 
-      const attemptTimeoutMs = resolveAttemptTimeoutMs(settings, isStream);
+      const attemptTimeoutMs = resolveAttemptTimeoutMs(settings, isStream, {
+        hasMoreCandidates: hasMoreCandidatesAfter(attempt),
+        payloadBytes: Buffer.byteLength(payloadJson, "utf8"),
+      });
 
       const attemptAbort = new AbortController();
       let timedOutMessage = "";
@@ -337,6 +359,7 @@ export async function handleOpenAiChatCompletions(req, res, { store, pool, auth,
             headers: upstream.headers,
             bodyText: errText,
             bucket,
+            modelId,
           });
 
           let parsedMsg = errText.slice(0, 1200);
@@ -487,12 +510,17 @@ export async function handleOpenAiChatCompletions(req, res, { store, pool, auth,
               const { done, value } = await reader.read();
               if (done) {
                 streamDone = true;
+                if (firstChunkOut.length > 0 && firstTokenMs === 0) {
+                  firstTokenMs = Math.max(1, Date.now() - startedAt);
+                }
                 break;
               }
               const out = transformer.push(value);
               if (out.length > 0) {
+                firstChunkOut += out;
+              }
+              if (transformer.sawMeaningfulOutput) {
                 firstTokenMs = Math.max(1, Date.now() - startedAt);
-                firstChunkOut = out;
                 break;
               }
             }

@@ -956,8 +956,41 @@ export class GatewayStore {
         now,
         id,
       );
-    this.#reloadAccountsCache();
-    this.#notifyStateChange("accounts");
+    const sec = this.accountsById.get(id);
+    const pub = this.accountsPublicById.get(id);
+    if (sec && pub) {
+      if (typeof snapshot.plan === "string") {
+        sec.plan = snapshot.plan;
+        pub.plan = snapshot.plan;
+      }
+      if (hasPayg) {
+        const paygVal = Boolean(snapshot.payg);
+        sec.payg = paygVal;
+        pub.payg = paygVal;
+      }
+      if (hasVibePayg) {
+        const vibePaygVal = Boolean(snapshot.vibePayg);
+        sec.vibePayg = vibePaygVal;
+        pub.vibePayg = vibePaygVal;
+      }
+      if (hasVibe) {
+        sec.vibe = snapshot.vibe === null ? null : { ...snapshot.vibe };
+        pub.vibe = snapshot.vibe === null ? null : { ...snapshot.vibe };
+      }
+      if (hasApiMeter) {
+        sec.apiMeter = snapshot.apiMeter === null ? null : { ...snapshot.apiMeter };
+        pub.apiMeter = snapshot.apiMeter === null ? null : { ...snapshot.apiMeter };
+      }
+      sec.budgetUpdatedAt = now;
+      pub.budgetUpdatedAt = now;
+      sec.budgetError = errorMsg;
+      pub.budgetError = errorMsg;
+      sec.updatedAt = now;
+      pub.updatedAt = now;
+    } else {
+      this.#reloadAccountsCache();
+    }
+    this.#notifyStateChange("budget");
     return this.getAccount(id);
   }
 

@@ -10,6 +10,11 @@ const SESSION_AFFINITY_MAX = 10_000;
 const PRUNE_INTERVAL_MS = 2 * 60 * 1000;
 const PRUNE_DRAIN_DELAY_MS = 250;
 const LIMIT_REPORT_THROTTLE_MS = 2_000;
+const TRANSIENT_STREAK_WINDOW_MS = 60_000;
+const TRANSIENT_COOLDOWN_MS = 30_000;
+const BUCKET_402_COOLDOWN_MS = 60 * 60 * 1000;
+const MODEL_TIER_BLOCK_MS = 10 * 60 * 1000;
+const REGULAR_BUDGET_REFRESH_CONCURRENCY = 4;
 export const EXHAUSTED_BUDGET_PROBE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 export const EXHAUSTED_BUDGET_PROBE_STAGGER_MS = 10_000;
 const EXHAUSTED_BUDGET_PROBE_CHECK_MS = 60 * 1000;
@@ -137,6 +142,7 @@ export class AccountPool {
     this.clusterBridge = options.clusterBridge ?? null;
     this.limitsByAccount = new Map();
     this.bucketCooldowns = new Map();
+    this.modelBlockUntil = new Map();
     this.transientStreak = new Map();
     this.inFlightByAccount = new Map();
     this.peerInFlightByAccount = new Map();
@@ -394,6 +400,7 @@ export class AccountPool {
   clearBucketCooldowns(accountId) {
     this.bucketCooldowns.delete(accountId);
     this.transientStreak.delete(accountId);
+    this.#clearModelBlocksForAccount(accountId);
     this.clusterBridge?.onClearBucketCooldowns?.(accountId);
   }
 
@@ -401,21 +408,91 @@ export class AccountPool {
     this.bucketCooldowns.delete(accountId);
     this.transientStreak.delete(accountId);
     this.limitsByAccount.delete(accountId);
+    this.#clearModelBlocksForAccount(accountId);
   }
 
   applyRemoteBucketCooldown(accountId, bucket, until) {
     this.#setBucketCooldown(accountId, bucket, until);
   }
 
+  applyRemoteModelBlock(accountId, modelId, until) {
+    this.#setModelBlock(accountId, modelId, until);
+  }
+
+  applyRemoteTransientFailure(accountId, { reason = "TRANSPORT", detail = "", at = Date.now(), triggerCooldown = false } = {}) {
+    if (!accountId) return 0;
+    const now = Number(at) || Date.now();
+    const prev = this.transientStreak.get(accountId);
+    const withinWindow = prev && now - prev.lastAt <= TRANSIENT_STREAK_WINDOW_MS;
+    const count = withinWindow ? prev.count + 1 : 1;
+    this.transientStreak.set(accountId, { count, lastAt: now });
+    if (triggerCooldown && this.#enabledAccountCount() > 1 && count >= 3) {
+      const cooldownUntil = Date.now() + TRANSIENT_COOLDOWN_MS;
+      this.transientStreak.delete(accountId);
+      this.store.setAccountCooldown(accountId, {
+        until: cooldownUntil,
+        reason,
+        lastError: detail,
+      });
+      return cooldownUntil;
+    }
+    return 0;
+  }
+
+  applyRemoteClearTransientStreak(accountId) {
+    if (accountId) this.transientStreak.delete(accountId);
+  }
+
   recordAccountSuccess(accountId) {
     if (!accountId) return;
-    this.transientStreak.delete(accountId);
+    if (this.transientStreak.delete(accountId)) {
+      this.clusterBridge?.onClearTransientStreak?.(accountId);
+    }
     // Only clear stored cooldown/error when the account actually had a stale failure,
     // avoiding an unconditional DB write on every successful 200 response.
     const acc = this.store.getAccount(accountId);
     if (acc && (acc.cooldownUntil > 0 || acc.cooldownReason !== "" || acc.lastError !== "")) {
       this.store.clearAccountCooldown(accountId);
     }
+  }
+
+  #setModelBlock(accountId, modelId, until) {
+    if (!accountId || !modelId || !Number.isFinite(until) || until <= Date.now()) return;
+    const key = `${accountId}:${modelId}`;
+    const prev = this.modelBlockUntil.get(key) || 0;
+    if (until > prev) this.modelBlockUntil.set(key, until);
+  }
+
+  #clearModelBlocksForAccount(accountId) {
+    if (!accountId || this.modelBlockUntil.size === 0) return;
+    const prefix = `${accountId}:`;
+    for (const key of this.modelBlockUntil.keys()) {
+      if (key.startsWith(prefix)) this.modelBlockUntil.delete(key);
+    }
+  }
+
+  #isModelBlocked(accountId, aliases, now) {
+    if (!accountId || !Array.isArray(aliases) || aliases.length === 0 || this.modelBlockUntil.size === 0) {
+      return false;
+    }
+    for (const alias of aliases) {
+      const key = `${accountId}:${alias}`;
+      const until = this.modelBlockUntil.get(key);
+      if (until === undefined) continue;
+      if (until > now) return true;
+      this.modelBlockUntil.delete(key);
+    }
+    return false;
+  }
+
+  #recentTransientPenalty(accountId, now) {
+    const entry = this.transientStreak.get(accountId);
+    if (!entry) return 0;
+    if (now - entry.lastAt > TRANSIENT_STREAK_WINDOW_MS) {
+      this.transientStreak.delete(accountId);
+      return 0;
+    }
+    return entry.count;
   }
 
   #getBucketCooldownUntil(accountId, bucket) {
@@ -433,14 +510,19 @@ export class AccountPool {
 
   #isBucketSnapshotExhausted(acc, bucket) {
     if (bucket === "api") {
-      const pct = acc.apiMeter?.percent;
-      if (typeof pct !== "number") return false;
       if (acc.apiMeter?.paygEnabled || acc.payg) return false;
+      if (!acc.apiMeter) {
+        return Boolean(acc.budgetUpdatedAt > 0 && !acc.budgetError && !acc.studioApiKey);
+      }
+      if (typeof acc.apiMeter.total === "number" && acc.apiMeter.total <= 0) return true;
+      const pct = acc.apiMeter.percent;
+      if (typeof pct !== "number") return false;
       return pct >= 99.9;
     }
     const pct = acc.vibe?.percent;
     if (typeof pct !== "number") return false;
     if (acc.vibe?.paygEnabled || acc.vibePayg) return false;
+    if (typeof acc.vibe?.total === "number" && acc.vibe.total <= 0) return true;
     return pct >= 99.9;
   }
 
@@ -554,6 +636,7 @@ export class AccountPool {
 
     const aliases = modelId ? modelAliases(modelId) : [];
     const servesModel = (acc) => {
+      if (this.#isModelBlocked(acc.id, aliases, now)) return false;
       if (aliases.length === 0) return true;
       if (!Array.isArray(acc.servedModels) || acc.servedModels.length === 0) return true;
       const set =
@@ -570,28 +653,29 @@ export class AccountPool {
     };
 
     const softCap = Number.isFinite(settings.maxConcurrentPerAccount) ? settings.maxConcurrentPerAccount : 0;
-    const usesRrTieBreak =
-      settings.routingStrategy === "round_robin" ||
-      settings.routingStrategy === "least_busy" ||
-      softCap > 0;
-    const rrOffset = usesRrTieBreak ? this.rrCursor : 0;
-    if (usesRrTieBreak) {
-      this.rrCursor = (this.rrCursor + 1) % 1_000_000;
-    }
+    const rrOffset = this.rrCursor;
+    this.rrCursor = (this.rrCursor + 1) % 1_000_000;
 
     const inFlightOf = (acc) => this.getAccountInFlight(acc.id);
     const isOverCap = (acc) => softCap > 0 && inFlightOf(acc) >= softCap;
     const usagePctOf = (entry) => usagePctFor(entry.account, entry.primaryBucket);
+    const penaltyOf = (acc) => this.#recentTransientPenalty(acc.id, now);
 
-    const sortByLeastBusyRr = (group) => {
-      if (group.length <= 1) return [...group];
+    const buildRotatedRank = (group) => {
       const copy = [...group];
       copy.sort((a, b) => a.account.priority - b.account.priority || a.account.createdAt - b.account.createdAt);
       const offset = rrOffset % copy.length;
       const rotated = [...copy.slice(offset), ...copy.slice(0, offset)];
       const rank = new Map(rotated.map((entry, idx) => [entry.account.id, idx]));
+      return { rotated, rank };
+    };
+
+    const sortByLeastBusyRr = (group) => {
+      if (group.length <= 1) return [...group];
+      const { rotated, rank } = buildRotatedRank(group);
       return rotated.sort(
         (a, b) =>
+          penaltyOf(a.account) - penaltyOf(b.account) ||
           inFlightOf(a.account) - inFlightOf(b.account) ||
           a.account.priority - b.account.priority ||
           (rank.get(a.account.id) ?? 0) - (rank.get(b.account.id) ?? 0) ||
@@ -604,25 +688,29 @@ export class AccountPool {
       if (settings.routingStrategy === "least_busy") {
         return sortByLeastBusyRr(group);
       }
-      const copy = [...group];
+      const { rotated, rank } = buildRotatedRank(group);
       if (settings.routingStrategy === "round_robin") {
-        copy.sort((a, b) => a.account.priority - b.account.priority || a.account.createdAt - b.account.createdAt);
-        const offset = rrOffset % copy.length;
-        return [...copy.slice(offset), ...copy.slice(0, offset)];
+        return rotated.sort((a, b) => penaltyOf(a.account) - penaltyOf(b.account));
       }
       if (settings.routingStrategy === "lowest_usage") {
-        return copy.sort(
+        return rotated.sort(
           (a, b) =>
+            penaltyOf(a.account) - penaltyOf(b.account) ||
             usagePctOf(a) - usagePctOf(b) ||
             a.account.priority - b.account.priority ||
-            a.account.lastUsedAt - b.account.lastUsedAt,
+            inFlightOf(a.account) - inFlightOf(b.account) ||
+            (rank.get(a.account.id) ?? 0) - (rank.get(b.account.id) ?? 0),
         );
       }
-      return copy.sort(
+      // smart: demote recently-failing poison-pill accounts, respect priority, spread across
+      // idle accounts via inFlight, then prefer lower usage and break ties with per-worker rr rank.
+      return rotated.sort(
         (a, b) =>
+          penaltyOf(a.account) - penaltyOf(b.account) ||
           a.account.priority - b.account.priority ||
+          inFlightOf(a.account) - inFlightOf(b.account) ||
           usagePctOf(a) - usagePctOf(b) ||
-          a.account.lastUsedAt - b.account.lastUsedAt,
+          (rank.get(a.account.id) ?? 0) - (rank.get(b.account.id) ?? 0),
       );
     };
 
@@ -668,26 +756,36 @@ export class AccountPool {
     }
 
     const preferred = sortGroup(activeEntries.filter((entry) => servesModel(entry.account)));
-    const tierFallback = sortGroup(activeEntries.filter((entry) => !servesModel(entry.account)));
+    const tierFallback = sortGroup(
+      activeEntries.filter((entry) => !servesModel(entry.account) && !this.#isModelBlocked(entry.account.id, aliases, now)),
+    );
+    const blockedFallback =
+      preferred.length === 0 && tierFallback.length === 0
+        ? sortGroup(activeEntries.filter((entry) => this.#isModelBlocked(entry.account.id, aliases, now)))
+        : [];
 
     if (pinnedId) {
       const idx = preferred.findIndex((entry) => entry.account.id === pinnedId);
       if (idx > 0) {
         const pinnedEntry = preferred[idx];
         const pinnedInFlight = inFlightOf(pinnedEntry.account);
+        const pinnedHasPenalty = penaltyOf(pinnedEntry.account) > 0;
+        const hasCleanAlternative = preferred.some(
+          (entry) => entry.account.id !== pinnedId && penaltyOf(entry.account) === 0,
+        );
         const hasLessBusyAlternative = preferred.some(
           (entry) => entry.account.id !== pinnedId && inFlightOf(entry.account) < pinnedInFlight,
         );
-        // Keep sticky session pinned for cache hits unless the pinned account has hit its
-        // soft concurrency cap and a strictly less-busy healthy account can absorb overflow.
-        if (!isOverCap(pinnedEntry.account) || !hasLessBusyAlternative) {
+        // Keep sticky session pinned for cache hits unless the pinned account recently failed
+        // or hit its soft concurrency cap while a healthier / less-busy alternative exists.
+        if (!(pinnedHasPenalty && hasCleanAlternative) && (!isOverCap(pinnedEntry.account) || !hasLessBusyAlternative)) {
           preferred.splice(idx, 1);
           preferred.unshift(pinnedEntry);
         }
       }
     }
 
-    for (const entry of [...preferred, ...tierFallback]) {
+    for (const entry of [...preferred, ...tierFallback, ...blockedFallback]) {
       pushCandidate(entry.account, entry.primaryBucket);
       for (const fallbackBucket of entry.fallbackBuckets) {
         pushCandidate(entry.account, fallbackBucket);
@@ -708,7 +806,10 @@ export class AccountPool {
   /**
    * Classify an upstream failure, apply appropriate cooldown, and decide whether to failover.
    */
-  recordAccountFailure(accountId, { status = 0, headers = null, bodyText = "", transportError = "", bucket = "vibe" } = {}) {
+  recordAccountFailure(
+    accountId,
+    { status = 0, headers = null, bodyText = "", transportError = "", bucket = "vibe", modelId = "" } = {},
+  ) {
     if (headers) this.captureLimits(accountId, headers, status);
     const now = Date.now();
     const retryAfterMs = resetInstant(headerValue(headers, "retry-after"));
@@ -716,8 +817,13 @@ export class AccountPool {
     const headerReset = this.#exhaustedResetAt(limits);
     const detail = (transportError || bodyText || `HTTP ${status}`).slice(0, 300);
 
-    // 403 tier_not_allowed: model-specific, skip other buckets on this account and try next account
+    // 403 tier_not_allowed: model-specific, block only (account, model) for 10 min without global lockout
     if (status === 403 && /tier_not_allowed|"code"\s*:\s*"?1910"?/i.test(bodyText)) {
+      if (modelId) {
+        const blockUntil = now + MODEL_TIER_BLOCK_MS;
+        this.#setModelBlock(accountId, modelId, blockUntil);
+        this.clusterBridge?.onModelBlock?.(accountId, modelId, blockUntil);
+      }
       return { failover: true, sameAccountBucketFailover: false, reason: "403 TIER_NOT_ALLOWED", cooldownUntil: 0 };
     }
 
@@ -731,9 +837,10 @@ export class AccountPool {
     }
 
     if (status === 402) {
-      const until = now + 15 * 60_000;
+      const until = now + BUCKET_402_COOLDOWN_MS;
       const settings = this.store.getSettings();
       const bucketOrder = this.#bucketOrderFor(settings);
+      const account = this.store.getAccount(accountId);
       this.#setBucketCooldown(accountId, bucket, until);
       this.clusterBridge?.onBucketCooldown?.(accountId, bucket, until);
       // Best-effort live budget refresh so the dashboard bars reflect the exhaustion right away
@@ -745,7 +852,9 @@ export class AccountPool {
 
       const otherBucket = bucketOrder.find((b) => b !== bucket);
       const canFallbackSameAccount =
-        otherBucket !== undefined && this.#getBucketCooldownUntil(accountId, otherBucket) <= now;
+        otherBucket !== undefined &&
+        this.#getBucketCooldownUntil(accountId, otherBucket) <= now &&
+        !(account && this.#isBucketSnapshotExhausted(account, otherBucket));
 
       if (!canFallbackSameAccount) {
         this.store.setAccountCooldown(accountId, { until, reason: "402 QUOTA_EXCEEDED", lastError: detail });
@@ -768,18 +877,19 @@ export class AccountPool {
     if (status === 0 || status === 408 || status >= 500) {
       const reason = status === 0 ? "TRANSPORT" : `${status} SERVER`;
       const prev = this.transientStreak.get(accountId);
-      const withinWindow = prev && now - prev.lastAt <= 60_000;
+      const withinWindow = prev && now - prev.lastAt <= TRANSIENT_STREAK_WINDOW_MS;
       const count = withinWindow ? prev.count + 1 : 1;
       this.transientStreak.set(accountId, { count, lastAt: now });
+      this.clusterBridge?.onTransientFailure?.(accountId, { reason, detail, at: now });
 
       // Never lock out the sole enabled account on transient network/5xx blips:
       // one slow/dropped connection must not block healthy concurrent traffic.
-      // With multiple enabled accounts, apply a brief 15s cooldown only after >= 3
-      // consecutive transient failures without an intervening success.
+      // With multiple enabled accounts, apply a 30s cooldown after >= 3 consecutive
+      // transient failures (synchronized across cluster workers via Primary).
       const enabledCount = this.#enabledAccountCount();
       let cooldownUntil = 0;
       if (enabledCount > 1 && count >= 3) {
-        cooldownUntil = now + 15_000;
+        cooldownUntil = now + TRANSIENT_COOLDOWN_MS;
         this.transientStreak.delete(accountId);
         this.store.setAccountCooldown(accountId, {
           until: cooldownUntil,
@@ -901,6 +1011,7 @@ export class AccountPool {
     includeRegular = true,
     includeExhausted = false,
     exhaustedProbeStaggerMs = EXHAUSTED_BUDGET_PROBE_STAGGER_MS,
+    regularConcurrency = REGULAR_BUDGET_REFRESH_CONCURRENCY,
   } = {}) {
     const now = Date.now();
     const accounts = this.store.listAccounts().filter((a) => a.enabled);
@@ -927,19 +1038,33 @@ export class AccountPool {
     );
 
     const resultsById = new Map();
-    const regularResults = await Promise.allSettled(
-      regularAccounts.map((account) => this.refreshAccountBudget(account.id)),
-    );
-    regularAccounts.forEach((account, i) => {
-      const res = regularResults[i];
-      resultsById.set(account.id, {
-        accountId: account.id,
-        ok: res.status === "fulfilled",
-        skipped: false,
-        account: res.status === "fulfilled" ? res.value : undefined,
-        error: res.status === "rejected" ? String(res.reason?.message ?? res.reason) : undefined,
-      });
-    });
+    const workerCount = Math.max(1, Math.min(regularAccounts.length, Math.floor(Number(regularConcurrency) || REGULAR_BUDGET_REFRESH_CONCURRENCY)));
+    let nextRegularIdx = 0;
+    const runRegularWorker = async () => {
+      while (nextRegularIdx < regularAccounts.length) {
+        const account = regularAccounts[nextRegularIdx];
+        nextRegularIdx += 1;
+        try {
+          const updated = await this.refreshAccountBudget(account.id);
+          resultsById.set(account.id, {
+            accountId: account.id,
+            ok: true,
+            skipped: false,
+            account: updated,
+          });
+        } catch (err) {
+          resultsById.set(account.id, {
+            accountId: account.id,
+            ok: false,
+            skipped: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    };
+    if (workerCount > 0) {
+      await Promise.all(Array.from({ length: workerCount }, () => runRegularWorker()));
+    }
 
     for (let i = 0; i < exhaustedProbes.length; i += 1) {
       const account = exhaustedProbes[i];

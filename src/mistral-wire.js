@@ -108,40 +108,15 @@ function updateMessageSeed(hash, msg) {
     hash.update("\n");
     msgSeeded = true;
   }
-  if (typeof msg.reasoning_content === "string" && updateBoundedHash(hash, msg.reasoning_content)) {
-    hash.update("\n");
-    msgSeeded = true;
-  } else if (typeof msg.reasoning === "string" && updateBoundedHash(hash, msg.reasoning)) {
-    hash.update("\n");
-    msgSeeded = true;
-  }
-  if (typeof msg.tool_call_id === "string" && msg.tool_call_id.length > 0) {
-    hash.update(`tcid:${msg.tool_call_id}\n`);
-    msgSeeded = true;
-  }
-  if (Array.isArray(msg.tool_calls)) {
-    for (const tc of msg.tool_calls) {
-      if (!tc || typeof tc !== "object") continue;
-      const id = typeof tc.id === "string" ? tc.id : "";
-      const name = typeof tc.function?.name === "string" ? tc.function.name : "";
-      const args = typeof tc.function?.arguments === "string" ? tc.function.arguments : "";
-      if (id || name || args) {
-        hash.update(`tc:${id}:${name}:`);
-        updateBoundedHash(hash, args);
-        hash.update("\n");
-        msgSeeded = true;
-      }
-    }
-  }
   return msgSeeded;
 }
 
 /**
  * Derive a stable session id for sticky routing (`x-affinity`) and account affinity.
- * Uses explicit client headers / metadata first; falls back to hashing the full opening
- * conversation anchor (leading system/developer prompts + full first user message + first
- * assistant reply and its immediate follow-up turn when present) so long `<system-reminder>`
- * wrappers never collide across unrelated users while multi-turn sessions stay sticky.
+ * Uses explicit client headers / metadata first; falls back to hashing all leading
+ * system/developer prompts plus the full first `user` message (head+tail bounded for
+ * large payloads) so long `<system-reminder>` wrappers never collide across unrelated
+ * users while Turn 1..N stay 100% consistent without drifting on assistant/thinking history.
  */
 export function deriveSessionId(headers = {}, body = {}) {
   const candidates = [
@@ -171,8 +146,6 @@ export function deriveSessionId(headers = {}, body = {}) {
   if (messages.length === 0) return "";
   const hash = createHash("sha256");
   let seeded = false;
-  let seenFirstUser = false;
-  let seenFirstAssistantAfterUser = false;
 
   for (const msg of messages) {
     if (!msg || typeof msg !== "object") continue;
@@ -180,21 +153,7 @@ export function deriveSessionId(headers = {}, body = {}) {
     if (updateMessageSeed(hash, msg)) {
       seeded = true;
     }
-    if (!seenFirstUser) {
-      if (role === "user") {
-        seenFirstUser = true;
-      }
-      continue;
-    }
-    if (!seenFirstAssistantAfterUser) {
-      if (role === "assistant") {
-        seenFirstAssistantAfterUser = true;
-      }
-      continue;
-    }
-    // Anchor right after the message immediately following the first assistant reply
-    // (e.g. tool result or turn-2 user prompt), which stays immutable for turns 2..N.
-    break;
+    if (role === "user") break;
   }
   return seeded ? `auto-${hash.digest("hex").slice(0, 16)}` : "";
 }
@@ -820,6 +779,7 @@ export class MistralSseTransformer {
     this.usage = null;
     this.inThinkTag = false;
     this.sentDone = false;
+    this.sawMeaningfulOutput = false;
     this.toolIndexMap = new Map();
     this.nextToolIndex = 0;
     this._outBuffer = "";
@@ -860,26 +820,32 @@ export class MistralSseTransformer {
     if (payload.length === 0) return "";
     if (payload === "[DONE]") {
       this.sentDone = true;
+      this.sawMeaningfulOutput = true;
       return "data: [DONE]\n\n";
     }
 
-    // Zero-parse fast path for plain-text SSE chunks (95%+ of streaming tokens)
+    // Zero-parse fast path for plain-text SSE chunks (95%+ of streaming tokens) once
+    // meaningful output has already been observed (so empty leading role chunks do not
+    // prematurely trigger first-token commit or disarm pre-first-token timeout failover).
     const hasUsage = payload.indexOf('"usage"') !== -1;
-    if (this.mode === "mistral_native") {
-      if (!hasUsage) return `data: ${payload}\n\n`;
-    } else if (
-      !hasUsage &&
-      payload.indexOf('"tool_calls"') === -1 &&
-      (this.mode === "reasoning_content" || !this.inThinkTag) &&
-      !hasArrayContent(payload)
-    ) {
-      return `data: ${payload}\n\n`;
+    if (this.sawMeaningfulOutput) {
+      if (this.mode === "mistral_native") {
+        if (!hasUsage) return `data: ${payload}\n\n`;
+      } else if (
+        !hasUsage &&
+        payload.indexOf('"tool_calls"') === -1 &&
+        (this.mode === "reasoning_content" || !this.inThinkTag) &&
+        !hasArrayContent(payload)
+      ) {
+        return `data: ${payload}\n\n`;
+      }
     }
 
     let event;
     try {
       event = JSON.parse(payload);
     } catch {
+      this.sawMeaningfulOutput = true;
       return `data: ${payload}\n\n`;
     }
 
@@ -887,16 +853,33 @@ export class MistralSseTransformer {
       this.usage = extractUsage(event.usage);
     }
 
+    const choice = Array.isArray(event?.choices) && event.choices.length > 0 ? event.choices[0] : null;
+    const delta = choice?.delta;
+
+    if (!this.sawMeaningfulOutput && choice) {
+      if (choice.finish_reason !== undefined && choice.finish_reason !== null) {
+        this.sawMeaningfulOutput = true;
+      } else if (delta && typeof delta === "object") {
+        const hasStrContent = typeof delta.content === "string" && delta.content.length > 0;
+        const hasArrContent = Array.isArray(delta.content) && extractContentParts(delta.content).length > 0;
+        const hasReasoning =
+          (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) ||
+          (typeof delta.reasoning === "string" && delta.reasoning.length > 0);
+        const hasTools = Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0;
+        if (hasStrContent || hasArrContent || hasReasoning || hasTools) {
+          this.sawMeaningfulOutput = true;
+        }
+      }
+    }
+
     if (this.mode === "mistral_native") {
       return `data: ${JSON.stringify(event)}\n\n`;
     }
 
-    if (!Array.isArray(event?.choices) || event.choices.length === 0) {
+    if (!choice) {
       return `data: ${JSON.stringify(event)}\n\n`;
     }
 
-    const choice = event.choices[0];
-    const delta = choice?.delta;
     if (!delta || typeof delta !== "object") {
       return `data: ${JSON.stringify(event)}\n\n`;
     }

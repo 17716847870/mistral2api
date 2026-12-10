@@ -13,6 +13,7 @@ const WORKER_METRICS_THRESHOLD = 128;
 const INFLIGHT_SYNC_MS = 50;
 const PIN_BATCH_MS = 100;
 const BUDGET_REFRESH_DEBOUNCE_MS = 10_000;
+const BUDGET_SNAPSHOT_DEBOUNCE_MS = 300;
 const SHUTDOWN_TIMEOUT_MS = 15_000;
 
 function safeIpcSend(target, msg) {
@@ -261,6 +262,7 @@ export async function runClusterPrimary(config, options = {}) {
   let shuttingDown = false;
   let suppressSnapshotBroadcast = false;
   let snapshotScheduled = false;
+  let budgetSnapshotTimer = null;
   let inFlightDirty = false;
   const pendingPinBroadcasts = new Map(); // sessionId -> { accountId, expiresAt, sourceWorkerId }
 
@@ -272,20 +274,42 @@ export async function runClusterPrimary(config, options = {}) {
   };
 
   let store;
-  const scheduleSnapshotBroadcast = () => {
-    if (snapshotScheduled || shuttingDown) return;
+  const flushSnapshotBroadcast = () => {
+    if (budgetSnapshotTimer !== null) {
+      clearTimeout(budgetSnapshotTimer);
+      budgetSnapshotTimer = null;
+    }
+    if (shuttingDown || !store) return;
+    broadcastToWorkers({ type: "snapshot", snapshot: store.exportSnapshot() });
+  };
+
+  const scheduleSnapshotBroadcast = (reason = "state") => {
+    if (shuttingDown) return;
+    if (reason === "budget") {
+      if (snapshotScheduled || budgetSnapshotTimer !== null) return;
+      budgetSnapshotTimer = setTimeout(() => {
+        budgetSnapshotTimer = null;
+        flushSnapshotBroadcast();
+      }, BUDGET_SNAPSHOT_DEBOUNCE_MS);
+      if (typeof budgetSnapshotTimer.unref === "function") budgetSnapshotTimer.unref();
+      return;
+    }
+    if (budgetSnapshotTimer !== null) {
+      clearTimeout(budgetSnapshotTimer);
+      budgetSnapshotTimer = null;
+    }
+    if (snapshotScheduled) return;
     snapshotScheduled = true;
     queueMicrotask(() => {
       snapshotScheduled = false;
-      if (shuttingDown || !store) return;
-      broadcastToWorkers({ type: "snapshot", snapshot: store.exportSnapshot() });
+      flushSnapshotBroadcast();
     });
   };
 
   store = new GatewayStore(config, {
     onStateChange(reason) {
       if (reason === "cooldown" && suppressSnapshotBroadcast) return;
-      scheduleSnapshotBroadcast();
+      scheduleSnapshotBroadcast(reason);
     },
   });
 
@@ -454,6 +478,56 @@ export async function runClusterPrimary(config, options = {}) {
         return;
       }
 
+      if (msg.type === "model_block") {
+        pool.applyRemoteModelBlock(msg.accountId, msg.modelId, msg.until);
+        broadcastToWorkers(
+          { type: "model_block", accountId: msg.accountId, modelId: msg.modelId, until: msg.until },
+          worker.id,
+        );
+        return;
+      }
+
+      if (msg.type === "transient_failure") {
+        let cooldownUntil = 0;
+        suppressSnapshotBroadcast = true;
+        try {
+          cooldownUntil = pool.applyRemoteTransientFailure(msg.accountId, {
+            reason: msg.reason,
+            detail: msg.detail,
+            at: msg.at,
+            triggerCooldown: true,
+          });
+        } finally {
+          suppressSnapshotBroadcast = false;
+        }
+        broadcastToWorkers(
+          {
+            type: "transient_failure",
+            accountId: msg.accountId,
+            reason: msg.reason,
+            detail: msg.detail,
+            at: msg.at,
+          },
+          worker.id,
+        );
+        if (cooldownUntil > Date.now()) {
+          broadcastToWorkers({
+            type: "cooldown",
+            accountId: msg.accountId,
+            until: cooldownUntil,
+            reason: msg.reason,
+            lastError: msg.detail,
+          });
+        }
+        return;
+      }
+
+      if (msg.type === "clear_transient_streak") {
+        pool.applyRemoteClearTransientStreak(msg.accountId);
+        broadcastToWorkers({ type: "clear_transient_streak", accountId: msg.accountId }, worker.id);
+        return;
+      }
+
       if (msg.type === "rate_limits") {
         pool.applyRemoteRateLimits(msg.accountId, msg.limits);
         broadcastToWorkers(
@@ -522,6 +596,10 @@ export async function runClusterPrimary(config, options = {}) {
     shuttingDown = true;
     clearInterval(inFlightTimer);
     clearInterval(pinTimer);
+    if (budgetSnapshotTimer !== null) {
+      clearTimeout(budgetSnapshotTimer);
+      budgetSnapshotTimer = null;
+    }
     pool.stopBackgroundRefresh();
 
     const activeWorkers = [...workersMeta.values()].map((m) => m.worker);
@@ -642,6 +720,15 @@ export async function runClusterWorker(config) {
       onBucketCooldown(accountId, bucket, until) {
         safeIpcSend(process, { type: "bucket_cooldown", accountId, bucket, until });
       },
+      onModelBlock(accountId, modelId, until) {
+        safeIpcSend(process, { type: "model_block", accountId, modelId, until });
+      },
+      onTransientFailure(accountId, { reason, detail, at }) {
+        safeIpcSend(process, { type: "transient_failure", accountId, reason, detail, at });
+      },
+      onClearTransientStreak(accountId) {
+        safeIpcSend(process, { type: "clear_transient_streak", accountId });
+      },
       onPinSession(sessionId, accountId, expiresAt) {
         safeIpcSend(process, { type: "pin_session", sessionId, accountId, expiresAt });
       },
@@ -714,6 +801,19 @@ export async function runClusterWorker(config) {
         break;
       case "bucket_cooldown":
         pool.applyRemoteBucketCooldown(msg.accountId, msg.bucket, msg.until);
+        break;
+      case "model_block":
+        pool.applyRemoteModelBlock(msg.accountId, msg.modelId, msg.until);
+        break;
+      case "transient_failure":
+        pool.applyRemoteTransientFailure(msg.accountId, {
+          reason: msg.reason,
+          detail: msg.detail,
+          at: msg.at,
+        });
+        break;
+      case "clear_transient_streak":
+        pool.applyRemoteClearTransientStreak(msg.accountId);
         break;
       case "clear_bucket_cooldowns":
         pool.applyRemoteClearBucketCooldowns(msg.accountId);

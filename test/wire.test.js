@@ -193,31 +193,25 @@ describe("Mistral wire translation & cache safety", () => {
     });
     assert.notEqual(convA, convB);
 
-    // Avoids colliding on turns 2..N even when turn 1 had an identical user prompt, and stays stable across turns 2..N
-    const parallelRun1Turn2 = [
+    // Stays 100% consistent from Turn 1 -> Turn 2 -> Turn 5 even when assistant reasoning_content is added or stripped
+    const convATurn1 = [
       { role: "system", content: sharedSystem },
-      { role: "user", content: `${sharedReminder}\nRun project audit` },
-      { role: "assistant", content: "", tool_calls: [{ id: "call_run1_a", type: "function", function: { name: "ls", arguments: "{}" } }] },
-      { role: "tool", tool_call_id: "call_run1_a", content: "src/ package.json" },
+      { role: "user", content: [{ type: "text", text: sharedReminder }, { type: "text", text: "Fix login bug in auth.ts" }] },
     ];
-    const parallelRun2Turn2 = [
-      { role: "system", content: sharedSystem },
-      { role: "user", content: `${sharedReminder}\nRun project audit` },
-      { role: "assistant", content: "", tool_calls: [{ id: "call_run2_b", type: "function", function: { name: "ls", arguments: "{}" } }] },
-      { role: "tool", tool_call_id: "call_run2_b", content: "app/ Cargo.toml" },
+    const convATurn2WithThinking = [
+      ...convATurn1,
+      { role: "assistant", content: "Checking auth.ts", reasoning_content: "Let me inspect the token check." },
+      { role: "user", content: "Also check refresh tokens" },
     ];
-    const sidRun1Turn2 = deriveSessionId({}, { messages: parallelRun1Turn2 });
-    const sidRun2Turn2 = deriveSessionId({}, { messages: parallelRun2Turn2 });
-    assert.notEqual(sidRun1Turn2, sidRun2Turn2);
-
-    const parallelRun1Turn5 = [
-      ...parallelRun1Turn2,
-      { role: "assistant", content: "Audit step 2" },
-      { role: "user", content: "Continue" },
-      { role: "assistant", content: "Audit step 3" },
-      { role: "user", content: "Wrap up" },
+    const convATurn5StrippedThinking = [
+      ...convATurn1,
+      { role: "assistant", content: "Checking auth.ts" },
+      { role: "user", content: "Also check refresh tokens" },
+      { role: "assistant", content: "Patched refresh flow" },
+      { role: "user", content: "Run tests" },
     ];
-    assert.equal(deriveSessionId({}, { messages: parallelRun1Turn5 }), sidRun1Turn2);
+    assert.equal(deriveSessionId({}, { messages: convATurn2WithThinking }), convA);
+    assert.equal(deriveSessionId({}, { messages: convATurn5StrippedThinking }), convA);
   });
 
   it("parses multi-format batch account lines cleanly", () => {
@@ -371,5 +365,18 @@ describe("Mistral wire translation & cache safety", () => {
     assert.ok(partB.includes('"content":"world"'));
     assert.ok(partB.includes("data: [DONE]"));
     assert.deepEqual(fastSse.usage, { inputTokens: 100, cacheReadTokens: 0, outputTokens: 20, totalTokens: 120 });
+
+    // Leading empty role chunk does NOT mark meaningful output until real content/reasoning/tool_calls arrive
+    const roleSse = new MistralSseTransformer({ reasoningOutputMode: "reasoning_content" });
+    const roleOut = roleSse.push(
+      enc.encode('data: {"id":"r1","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}\n\n'),
+    );
+    assert.ok(roleOut.includes('"role":"assistant"'));
+    assert.equal(roleSse.sawMeaningfulOutput, false);
+    const tokenOut = roleSse.push(
+      enc.encode('data: {"id":"r1","choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\n'),
+    );
+    assert.ok(tokenOut.includes('"content":"Hi"'));
+    assert.equal(roleSse.sawMeaningfulOutput, true);
   });
 });

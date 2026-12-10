@@ -52,6 +52,21 @@ describe("gateway timeout settings", () => {
     assert.equal(resolveAttemptTimeoutMs(settings, true), 0);
     assert.equal(resolveAttemptTimeoutMs(settings, false), 90_000);
   });
+
+  it("applies payload-aware fast-failover caps on non-final stream attempts while keeping full final timeout", () => {
+    const settings = normalizeGatewaySettings({ firstTokenTimeoutSec: 60 });
+    assert.equal(resolveAttemptTimeoutMs(settings, true, { hasMoreCandidates: true, payloadBytes: 100_000 }), 12_000);
+    assert.equal(resolveAttemptTimeoutMs(settings, true, { hasMoreCandidates: true, payloadBytes: 600_000 }), 20_000);
+    assert.equal(resolveAttemptTimeoutMs(settings, true, { hasMoreCandidates: true, payloadBytes: 1_500_000 }), 30_000);
+    assert.equal(resolveAttemptTimeoutMs(settings, true, { hasMoreCandidates: true, payloadBytes: 3_000_000 }), 40_000);
+    // Final attempt always preserves full configured timeout so large cold prefills do not false-502
+    assert.equal(resolveAttemptTimeoutMs(settings, true, { hasMoreCandidates: false, payloadBytes: 100_000 }), 60_000);
+    // Respects tighter user-configured timeouts
+    assert.equal(
+      resolveAttemptTimeoutMs({ firstTokenTimeoutSec: 8 }, true, { hasMoreCandidates: true, payloadBytes: 100_000 }),
+      8_000,
+    );
+  });
 });
 
 describe("request body size limit", () => {
