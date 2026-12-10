@@ -1504,33 +1504,35 @@ function renderMonitor() {
   clearNode(gauges);
   const utilPct = p.softCapacity > 0 ? Math.min(100, (p.inFlight / p.softCapacity) * 100) : 0;
   const utilTone = utilPct >= 80 ? "danger" : utilPct >= 55 ? "warn" : "";
+  const netP50 = s.netRttMs?.count > 0 ? s.netRttMs.p50 : 0;
+  const netPct = netP50 > 0 ? Math.min(100, (netP50 / 2_000) * 100) : 0;
+  const netTone = netP50 >= 1_500 ? "danger" : netP50 >= 600 ? "warn" : "";
   const kongShare =
     s.upstreamKongMs?.count > 0 && s.ttft?.p50 > 0
       ? Math.min(100, (s.upstreamKongMs.p50 / s.ttft.p50) * 100)
       : 0;
-  const under6sPct = (Number(s.under6sRate) || 0) * 100;
-  const under6sTone = under6sPct < 60 ? "danger" : under6sPct < 80 ? "warn" : "";
+  const kongTone = (s.upstreamKongMs?.p50 || 0) >= 4_000 ? "danger" : (s.upstreamKongMs?.p50 || 0) >= 2_500 ? "warn" : "accent";
 
   gauges.append(
     buildMonitorGauge(
-      "号池并发饱和度（号池侧）",
+      "我们号池负载",
       p.softCapacity > 0 ? `${p.inFlight} / ${p.softCapacity} (${utilPct.toFixed(0)}%)` : `并发 ${p.inFlight}`,
       utilPct,
       utilTone,
     ),
     buildMonitorGauge(
-      "官方 Kong 耗时占比（官方侧）",
-      s.upstreamKongMs?.count > 0
-        ? `${formatLatencyMs(s.upstreamKongMs.p50)} (${kongShare.toFixed(0)}%)`
-        : "等待实时流样本",
-      kongShare,
-      kongShare >= 75 && (s.ttft?.p50 || 0) >= 3_500 ? "warn" : "accent",
+      "我们网络往返",
+      s.netRttMs?.count > 0 ? formatLatencyMs(netP50) : "等待实时样本",
+      netPct,
+      netTone,
     ),
     buildMonitorGauge(
-      "6 秒内出首字达成率",
-      s.streamOk > 0 ? `${under6sPct.toFixed(1)}%` : "—",
-      s.streamOk > 0 ? under6sPct : 0,
-      under6sTone,
+      "Mistral 官方耗时",
+      s.upstreamKongMs?.count > 0
+        ? `${formatLatencyMs(s.upstreamKongMs.p50)} (占首字 ${kongShare.toFixed(0)}%)`
+        : "等待实时样本",
+      kongShare,
+      kongTone,
     ),
   );
 
@@ -1543,7 +1545,7 @@ function renderMonitor() {
   // 2. Probe results if present
   renderMonitorProbe(data.lastProbe);
 
-  // 3. 6 KPI Cards
+  // 3. 4 Core KPI Cards (clear, zero jargon)
   const stats = $("monitor-stats");
   clearNode(stats);
   const ttft = s.ttft || {};
@@ -1551,20 +1553,31 @@ function renderMonitor() {
   const envoy = s.upstreamEnvoyMs || {};
   const net = s.netRttMs || {};
   const overhead = s.failoverOverheadMs || {};
-  const smallTier = data.contextTiers?.small || {};
+  const under6sPct = ((Number(s.under6sRate) || 0) * 100).toFixed(1);
+  const hedgeTotalRate =
+    typeof s.hedgeTotalRate === "number"
+      ? s.hedgeTotalRate
+      : s.totalRequests > 0
+        ? (Number(s.hedgedCount) || 0) / s.totalRequests
+        : 0;
+  const hedgeTotalPct = (hedgeTotalRate * 100).toFixed(1);
 
   stats.append(
     el(
       "div",
       { className: "stat-tile" },
-      el("span", { className: "stat-label" }, "端到端首字 P50 / P90"),
-      el("span", { className: "stat-value" }, `${formatLatencyMs(ttft.p50)} / ${formatLatencyMs(ttft.p90)}`),
-      el("span", { className: "hint" }, `P95 ${formatLatencyMs(ttft.p95)} · 最慢 ${formatLatencyMs(ttft.max)} · >30s 共 ${data.buckets?.gt30s || 0} 条`),
+      el("span", { className: "stat-label" }, "整体首字速度 (P50)"),
+      el("span", { className: `stat-value ${latencyClass(ttft.p50)}` }, formatLatencyMs(ttft.p50)),
+      el(
+        "span",
+        { className: "hint" },
+        `P90 ${formatLatencyMs(ttft.p90)} · 6 秒内 ${s.streamOk > 0 ? `${under6sPct}%` : "—"} · >30s 共 ${data.buckets?.gt30s || 0} 条`,
+      ),
     ),
     el(
       "div",
       { className: "stat-tile" },
-      el("span", { className: "stat-label" }, "官方 Kong vs 本机网络"),
+      el("span", { className: "stat-label" }, "官方耗时 vs 我们网络"),
       el(
         "span",
         { className: "stat-value" },
@@ -1573,51 +1586,29 @@ function renderMonitor() {
       el(
         "span",
         { className: "hint" },
-        `Envoy 推理 ${envoy.count > 0 ? formatLatencyMs(envoy.p50) : "—"} · 切号等待 P90 ${formatLatencyMs(overhead.p90)}`,
+        `官方推理 ${envoy.count > 0 ? formatLatencyMs(envoy.p50) : "—"} · 切号等待 P90 ${formatLatencyMs(overhead.p90)}`,
       ),
     ),
     el(
       "div",
       { className: "stat-tile" },
-      el("span", { className: "stat-label" }, "号池并发与负载"),
+      el("span", { className: "stat-label" }, "我们号池承载"),
       el("span", { className: "stat-value" }, `${p.inFlight || 0} / ${p.softCapacity || "∞"}`),
       el(
         "span",
         { className: "hint" },
-        `${p.healthy || 0} 可用 · ${p.coolingDown || 0} 冷却 · 单号并发 ${p.minAccountInFlight || 0}~${p.maxAccountInFlight || 0}`,
+        `${p.healthy || 0} 号可用 · ${p.coolingDown || 0} 号冷却 · 6s 对冲救回 ${s.hedgedCount || 0} 次 (${hedgeTotalPct}%)`,
       ),
     ),
     el(
       "div",
       { className: "stat-tile" },
-      el("span", { className: "stat-label" }, "6s 对冲救回 / 切号"),
-      el("span", { className: "stat-value" }, `${s.hedgedCount || 0} / ${s.totalFailovers || 0}`),
-      el(
-        "span",
-        { className: "hint" },
-        `对冲率 ${formatPercent(s.hedgeRate)} · 超时 ${s.timeoutErrors || 0} · 429 ${(s.rateLimitErrors || 0) + (s.capacity429Errors || 0)} · 5xx ${s.upstream5xxErrors || 0}`,
-      ),
-    ),
-    el(
-      "div",
-      { className: "stat-tile" },
-      el("span", { className: "stat-label" }, "窗口吞吐与成功率"),
+      el("span", { className: "stat-label" }, "请求成功率 / 吞吐"),
       el("span", { className: "stat-value" }, formatPercent(s.successRate)),
       el(
         "span",
         { className: "hint" },
-        `${s.totalRequests || 0} 请求 (${s.rpm || 0} RPM) · 报错 ${s.realErrors || 0} · 取消 ${s.clientAborts || 0}`,
-      ),
-    ),
-    el(
-      "div",
-      { className: "stat-tile" },
-      el("span", { className: "stat-label" }, "平均上下文 / 缓存命中"),
-      el("span", { className: "stat-value" }, `${formatTokens(s.avgPromptTokens)} / ${formatPercent(s.cacheHitRate)}`),
-      el(
-        "span",
-        { className: "hint" },
-        `<50K 常规请求首字 P50：${smallTier.count > 0 ? formatLatencyMs(smallTier.p50) : "—"} (${smallTier.count || 0} 条)`,
+        `${s.rpm || 0} 次/分 · 报错 ${s.realErrors || 0} · 均 ${formatTokens(s.avgPromptTokens)} Tok · 缓存 ${formatPercent(s.cacheHitRate)}`,
       ),
     ),
   );
@@ -1625,18 +1616,18 @@ function renderMonitor() {
   // 4. Timeline chart
   renderMonitorTimeline(data.timeline || []);
 
-  // 5. TTFT Buckets & Context tiers
+  // 5. TTFT Buckets & Context tier cards (responsive grid, zero table clutter)
   const bucketsEl = $("monitor-buckets");
   clearNode(bucketsEl);
   const b = data.buckets || {};
   const totalStreams = Math.max(1, s.streamOk || 0);
   const bucketRows = [
-    { label: "< 3s", count: b.lt3s || 0, tone: "" },
-    { label: "3s ~ 6s", count: b.s3_6 || 0, tone: "" },
-    { label: "6s ~ 10s", count: b.s6_10 || 0, tone: "accent" },
-    { label: "10s ~ 15s", count: b.s10_15 || 0, tone: "warn" },
-    { label: "15s ~ 30s", count: b.s15_30 || 0, tone: "warn" },
-    { label: "> 30s", count: b.gt30s || 0, tone: "danger" },
+    { label: "< 3s 极快", count: b.lt3s || 0, tone: "" },
+    { label: "3~6s 正常", count: b.s3_6 || 0, tone: "" },
+    { label: "6~10s 偏慢", count: b.s6_10 || 0, tone: "accent" },
+    { label: "10~15s 较慢", count: b.s10_15 || 0, tone: "warn" },
+    { label: "15~30s 很慢", count: b.s15_30 || 0, tone: "warn" },
+    { label: "> 30s 卡顿", count: b.gt30s || 0, tone: "danger" },
   ];
   for (const row of bucketRows) {
     const pct = s.streamOk > 0 ? (row.count / totalStreams) * 100 : 0;
@@ -1656,177 +1647,24 @@ function renderMonitor() {
     );
   }
 
-  const tiersBody = $("monitor-tiers-tbody");
-  clearNode(tiersBody);
+  const tiersGrid = $("monitor-tiers-grid");
+  clearNode(tiersGrid);
   const tiers = [
-    { name: "< 50K（常规）", stat: data.contextTiers?.small },
-    { name: "50K ~ 200K（中长）", stat: data.contextTiers?.medium },
-    { name: "> 200K（超长）", stat: data.contextTiers?.large },
+    { name: "常规 (<50K)", stat: data.contextTiers?.small },
+    { name: "中长 (50~200K)", stat: data.contextTiers?.medium },
+    { name: "超长 (>200K)", stat: data.contextTiers?.large },
   ];
   for (const item of tiers) {
     const st = item.stat || {};
-    tiersBody.append(
+    tiersGrid.append(
       el(
-        "tr",
-        null,
-        el("td", null, item.name),
-        el("td", { className: "tabular" }, String(st.count || 0)),
-        el("td", { className: `tabular ${latencyClass(st.p50)}` }, formatLatencyMs(st.p50)),
-        el("td", { className: `tabular ${latencyClass(st.p90)}` }, formatLatencyMs(st.p90)),
-        el("td", { className: "tabular" }, formatLatencyMs(st.max)),
+        "div",
+        { className: "monitor-tier-card" },
+        el("span", { className: "monitor-tier-title" }, item.name),
+        el("span", { className: `monitor-tier-p50 ${latencyClass(st.p50)}` }, formatLatencyMs(st.p50)),
+        el("span", { className: "monitor-tier-meta" }, `P90 ${formatLatencyMs(st.p90)} · ${st.count || 0} 条`),
       ),
     );
-  }
-
-  // 6. By Outbound IP table
-  const ipsBody = $("monitor-ips-tbody");
-  clearNode(ipsBody);
-  const ipRows = data.byOutboundIp || [];
-  if (ipRows.length === 0) {
-    ipsBody.append(el("tr", null, el("td", { colSpan: "6", className: "hint" }, "暂无出口 IP 样本")));
-  } else {
-    for (const r of ipRows) {
-      ipsBody.append(
-        el(
-          "tr",
-          null,
-          el("td", { className: "mono" }, r.outboundIp),
-          el("td", { className: "tabular" }, `${r.activeAccounts} 号 / 并发 ${r.inFlight}`),
-          el("td", { className: "tabular" }, String(r.requests)),
-          el(
-            "td",
-            { className: "tabular" },
-            el("span", { className: latencyClass(r.ttftP50) }, formatLatencyMs(r.ttftP50)),
-            " / ",
-            el("span", { className: latencyClass(r.ttftP90) }, formatLatencyMs(r.ttftP90)),
-          ),
-          el(
-            "td",
-            { className: "tabular" },
-            `${formatLatencyMs(r.kongP50)} / ${formatLatencyMs(r.netRttP50)}`,
-          ),
-          el(
-            "td",
-            { className: "tabular" },
-            r.errors > 0 ? el("span", { className: "chip chip-danger" }, `${r.errors} 错`) : el("span", { className: "hint" }, "0 错"),
-            " ",
-            r.hedged > 0 ? el("span", { className: "chip chip-warn" }, `${r.hedged} 对冲`) : null,
-          ),
-        ),
-      );
-    }
-  }
-
-  // 7. By Account table (slowest / errors first)
-  const accBody = $("monitor-accounts-tbody");
-  clearNode(accBody);
-  const accRows = data.byAccount || [];
-  if (accRows.length === 0) {
-    accBody.append(el("tr", null, el("td", { colSpan: "6", className: "hint" }, "当前窗口暂无账号样本")));
-  } else {
-    for (const r of accRows) {
-      accBody.append(
-        el(
-          "tr",
-          null,
-          el(
-            "td",
-            null,
-            el(
-              "div",
-              { className: "monitor-cell-stack" },
-              el("span", { title: r.accountName }, r.accountName),
-              r.outboundIp ? el("span", { className: "hint mono" }, r.outboundIp) : null,
-            ),
-          ),
-          el("td", { className: "tabular" }, String(r.inFlight || 0)),
-          el("td", { className: "tabular" }, String(r.requests)),
-          el(
-            "td",
-            { className: "tabular" },
-            el("span", { className: latencyClass(r.ttftP50) }, formatLatencyMs(r.ttftP50)),
-            " / ",
-            el("span", { className: latencyClass(r.ttftP90) }, formatLatencyMs(r.ttftP90)),
-          ),
-          el("td", { className: "tabular" }, formatLatencyMs(r.kongP50)),
-          el(
-            "td",
-            null,
-            r.cooling
-              ? el("span", { className: "chip chip-danger", title: r.coolingReason }, "冷却中")
-              : r.errors > 0
-                ? el("span", { className: "chip chip-danger" }, `${r.errors} 错`)
-                : r.hedged > 0
-                  ? el("span", { className: "chip chip-warn" }, `${r.hedged} 对冲`)
-                  : el("span", { className: "chip chip-success" }, "正常"),
-          ),
-        ),
-      );
-    }
-  }
-
-  // 8. Recent slow / hedged / error requests table
-  const slowBody = $("monitor-slow-tbody");
-  clearNode(slowBody);
-  const slowRows = data.slowRequests || [];
-  if (slowRows.length === 0) {
-    slowBody.append(el("tr", null, el("td", { colSpan: "8", className: "hint" }, "当前窗口无 ≥6s 慢请求、对冲或异常记录。")));
-  } else {
-    for (const r of slowRows) {
-      const cachePct = r.promptTokens > 0 ? `${((r.cacheReadTokens / r.promptTokens) * 100).toFixed(0)}%` : "—";
-      const statusChip =
-        r.status >= 200 && r.status < 300
-          ? el("span", { className: "chip chip-success" }, String(r.status))
-          : el("span", { className: "chip chip-danger" }, String(r.status || "ERR"));
-      const tags = [];
-      if (r.hedged) tags.push(el("span", { className: "chip chip-warn" }, "6s对冲胜出"));
-      if (r.failovers > 0) tags.push(el("span", { className: "chip chip-warn" }, `切号×${r.failovers}`));
-      if (r.error) tags.push(el("span", { className: "hint", title: r.error }, r.error.slice(0, 60)));
-      if (tags.length === 0 && r.promptTokens > 200_000) {
-        tags.push(el("span", { className: "chip chip-neutral" }, "超长上下文"));
-      }
-      if (tags.length === 0) {
-        tags.push(
-          el(
-            "span",
-            { className: "hint" },
-            r.upstreamKongMs >= 5_000 ? "官方上游慢" : "单次响应慢",
-          ),
-        );
-      }
-
-      slowBody.append(
-        el(
-          "tr",
-          null,
-          el("td", { className: "mono tabular" }, formatDateTime(r.at)),
-          el("td", null, statusChip),
-          el(
-            "td",
-            null,
-            el(
-              "div",
-              { className: "monitor-cell-stack" },
-              el("span", null, r.accountName || "—"),
-              r.outboundIp ? el("span", { className: "hint mono" }, r.outboundIp) : null,
-            ),
-          ),
-          el("td", { className: "tabular" }, `${formatTokens(r.promptTokens)} (${cachePct})`),
-          el("td", { className: `tabular ${latencyClass(r.ttftMs)}` }, formatLatencyMs(r.ttftMs)),
-          el(
-            "td",
-            { className: `tabular ${latencyClass(r.upstreamKongMs)}` },
-            r.upstreamKongMs >= 0 ? formatLatencyMs(r.upstreamKongMs) : "—",
-          ),
-          el(
-            "td",
-            { className: "tabular" },
-            `${r.netRttMs >= 0 ? formatLatencyMs(r.netRttMs) : "—"} / ${r.failoverOverheadMs > 0 ? formatLatencyMs(r.failoverOverheadMs) : "0ms"}`,
-          ),
-          el("td", null, ...tags),
-        ),
-      );
-    }
   }
 }
 
@@ -1864,7 +1702,7 @@ async function runMonitorProbe() {
     showBanner(err.message, "error");
   } finally {
     btn.disabled = false;
-    btn.textContent = "探测出口延迟";
+    btn.textContent = "探测官方延迟";
   }
 }
 

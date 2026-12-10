@@ -1687,18 +1687,40 @@ dialog::backdrop {
   white-space: nowrap;
 }
 
-.monitor-scroll-table {
-  max-block-size: 380px;
-  overflow-y: auto;
-  scrollbar-gutter: stable;
-  overscroll-behavior: contain;
+.monitor-tiers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 0.6rem;
+  padding-block-start: 0.35rem;
+  border-block-start: 1px solid var(--border);
 }
 
-.monitor-cell-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 0.14rem;
+.monitor-tier-card {
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
   min-inline-size: 0;
+}
+
+.monitor-tier-title {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.monitor-tier-p50 {
+  font-size: 1.05rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.monitor-tier-meta {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .monitor-latency-hot {

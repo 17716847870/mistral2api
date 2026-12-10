@@ -88,6 +88,30 @@ describe("PerformanceMonitor telemetry & root-cause diagnosis", () => {
     assert.equal(snap.diagnosis.owner, "upstream");
     assert.ok(snap.summary.netRttMs.p50 <= 120);
     assert.equal(snap.summary.upstreamKongMs.p50, 5_510);
+    assert.equal(snap.summary.hedgeTotalRate, 0.2);
+    assert.ok(snap.diagnosis.reasons.some((r) => r.includes("占总请求 20.0%")));
+  });
+
+  it("reports hedged rescue percentage of total requests when overall pool is healthy", () => {
+    const monitor = new PerformanceMonitor();
+    const now = Date.now();
+    for (let i = 0; i < 25; i += 1) {
+      monitor.record({
+        at: now - i * 1000,
+        status: 200,
+        stream: true,
+        ttftMs: i === 0 ? 6_800 : 1_400,
+        winnerTtftMs: i === 0 ? 1_200 : 1_400,
+        headersMs: 1_200,
+        upstreamKongMs: 1_100,
+        hedged: i === 0,
+      });
+    }
+    const snap = monitor.getSnapshot({ window: "5m", ...makeMockPool({ healthy: 30, inFlight: 5, softCap: 10 }) });
+    assert.equal(snap.diagnosis.code, "healthy");
+    assert.equal(snap.summary.hedgedCount, 1);
+    assert.equal(snap.summary.hedgeTotalRate, 0.04);
+    assert.ok(snap.diagnosis.reasons.some((r) => r.includes("占总请求 4.0%")));
   });
 
   it("attributes saturated pool concurrency to pool bottleneck", () => {

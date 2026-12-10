@@ -524,6 +524,7 @@ export class PerformanceMonitor {
     const successRate = nonAbortTotal > 0 ? ok200.length / nonAbortTotal : 1;
     const errorRate = nonAbortTotal > 0 ? realErrors.length / nonAbortTotal : 0;
     const hedgeRate = okStreams.length > 0 ? hedgedCount / okStreams.length : 0;
+    const hedgeTotalRate = totalRequests > 0 ? hedgedCount / totalRequests : 0;
     const failoverRate = totalRequests > 0 ? failoverReqs / totalRequests : 0;
     const rpm = Number((totalRequests / (windowMs / 60_000)).toFixed(1));
     const avgPromptTokens = okStreams.length > 0 ? Math.round(sumPromptTokens / okStreams.length) : 0;
@@ -549,6 +550,7 @@ export class PerformanceMonitor {
       minAccountInFlight,
       errorRate,
       hedgeRate,
+      hedgeTotalRate,
       hedgedCount,
       failoverRate,
       totalFailovers,
@@ -584,6 +586,7 @@ export class PerformanceMonitor {
         failoverOverheadMs: failoverOverheadStats,
         hedgedCount,
         hedgeRate,
+        hedgeTotalRate,
         failoverReqs,
         totalFailovers,
         failoverRate,
@@ -631,10 +634,10 @@ export class PerformanceMonitor {
         code: "pool_empty",
         severity: "danger",
         owner: "pool",
-        ownerLabel: "号池侧异常",
-        headline: "当前没有可用的健康账号",
-        summary: `活跃池中 ${m.coolingCount} 个账号处于冷却中，其余已停用或额度耗尽，请求无法正常调度。`,
-        reasons: ["请检查账号池页面中的冷却原因与剩余额度，必要时补充新账号。"],
+        ownerLabel: "我们号池不可用",
+        headline: "当前没有可用的健康账号（号池侧故障）",
+        summary: `活跃池中 ${m.coolingCount} 个账号冷却中，其余已停用或额度耗尽。`,
+        reasons: ["请到「账号池」查看冷却原因或补充新账号。"],
       };
     }
 
@@ -644,11 +647,11 @@ export class PerformanceMonitor {
         severity: "neutral",
         owner: "idle",
         ownerLabel: "流量观察中",
-        headline: "当前时间窗口请求较少，等待更多样本",
-        summary: `窗口内仅有 ${m.totalRequests} 条请求，当前 ${m.healthyCount} 个健康号在线、并发 ${m.totalInFlight}。`,
+        headline: "当前窗口请求太少，等待更多流量样本",
+        summary: `窗口内仅 ${m.totalRequests} 条请求，当前 ${m.healthyCount} 个健康号在线、并发 ${m.totalInFlight}。`,
         reasons: [
-          `号池可用容量：${m.healthyCount} 个健康号${m.softCapacity > 0 ? `（软上限总并发 ${m.softCapacity}）` : ""}，当前冷却 ${m.coolingCount} 个。`,
-          "可点击右上角「探测出口延迟」直接测试各出口 IP 到 Mistral 官方的实时网络延迟（不消耗 Token）。",
+          `号池余量：${m.healthyCount} 个健康号${m.softCapacity > 0 ? `（软上限总并发 ${m.softCapacity}）` : ""}，冷却 ${m.coolingCount} 个。`,
+          "可点右上角「探测官方延迟」立刻测试到 Mistral 官方的网络与响应速度（0 Token）。",
         ],
       };
     }
@@ -707,9 +710,9 @@ export class PerformanceMonitor {
         code: "pool_bottleneck",
         severity: "danger",
         owner: "pool",
-        ownerLabel: "号池侧偏慢 / 过载",
-        headline: "当前瓶颈主要在【你的号池容量与并发压力】",
-        summary: `活跃号池并发偏满或冷却比例较高，建议增加健康账号或适当分散流量，避免单号排队和频繁切号。`,
+        ownerLabel: "我们号池卡",
+        headline: "现在偏卡，主要是【我们号池并发满 / 限流多】",
+        summary: `活跃号池并发偏满或冷却比例较高，建议补充健康账号或适当分流。`,
         reasons,
       };
     }
@@ -717,52 +720,57 @@ export class PerformanceMonitor {
     // 2. Single degraded egress IP
     if (badIp) {
       reasons.push(
-        `出口 IP ${badIp.slowest.outboundIp} 首字 P50 为 ${fmtSec(badIp.slowest.ttftP50)}（错误率 ${(badIp.slowest.errorRate * 100).toFixed(1)}%），明显慢于同池最快的 ${badIp.fastest.outboundIp}（${fmtSec(badIp.fastest.ttftP50)}）。`,
+        `出口 IP ${badIp.slowest.outboundIp} 首字 P50 达 ${fmtSec(badIp.slowest.ttftP50)}（错误率 ${(badIp.slowest.errorRate * 100).toFixed(1)}%），明显慢于同池 ${badIp.fastest.outboundIp}（${fmtSec(badIp.fastest.ttftP50)}）。`,
       );
       if (badIp.slowest.netRttP50 > 0) {
-        reasons.push(`该出口 IP 估算网络往返 P50 为 ${fmtSec(badIp.slowest.netRttP50)}。`);
+        reasons.push(`该出口 IP 本机网络往返 P50 为 ${fmtSec(badIp.slowest.netRttP50)}。`);
       }
-      reasons.push("建议在下方「按出口 IP 对比」核对后，从 OUTBOUND_IPS 临时摘除异常出口 IP（账号会自动迁移到健康 IP）。");
+      reasons.push("建议先点击「探测官方延迟」复核，若持续慢可从 OUTBOUND_IPS 暂时摘除该 IP。");
       return {
         code: "egress_ip_degraded",
         severity: "warn",
         owner: "network",
-        ownerLabel: "单条出口 IP 异常",
-        headline: `出口 IP ${badIp.slowest.outboundIp} 明显劣化，拖慢了部分请求`,
-        summary: "并非全池或官方整体故障，而是某一条出口 IP 的延迟/错误率显著高于其他出口。",
+        ownerLabel: "我们单条出口 IP 卡",
+        headline: `部分请求偏卡，主要是【我们出口 IP ${badIp.slowest.outboundIp} 劣化】`,
+        summary: "不是官方整体卡，而是这条出口 IP 明显慢于其他出口。",
         reasons,
       };
     }
 
     // 3. Network link slow (high net RTT, low Kong latency)
     if (networkSlow && !kongDominates) {
-      reasons.push(`本机到 Mistral 的网络往返 P50 高达 ${fmtSec(m.netRttStats.p50)}，而官方 Kong 处理仅 ${fmtSec(m.kongStats.p50)}。`);
-      reasons.push(`号池健康度正常（${m.healthyCount} 个健康号，当前并发 ${m.totalInFlight}），瓶颈在宿主机到海外上游的网络链路。`);
+      reasons.push(`本机到 Mistral 的网络往返 P50 达 ${fmtSec(m.netRttStats.p50)}，而官方处理仅 ${fmtSec(m.kongStats.p50)}。`);
+      reasons.push(`号池本身健康（${m.healthyCount} 个可用号，并发 ${m.totalInFlight}），卡在服务器海外出口链路。`);
       return {
         code: "network_slow",
         severity: "warn",
         owner: "network",
-        ownerLabel: "出口网络链路偏慢",
-        headline: "瓶颈在【服务器到 Mistral 的网络链路】",
-        summary: "号池与官方推理均正常，但跨境建连/传输往返耗时偏高。",
+        ownerLabel: "我们出口网络卡",
+        headline: "现在偏卡，主要是【我们服务器到官方的网络慢】",
+        summary: "号池和 Mistral 官方响应都正常，但服务器海外线路延迟偏高。",
         reasons,
       };
     }
 
     // 4. Large context workload only (short prompts fast, >200k slow)
     if (shortPromptFast && largePromptHeavy && m.kongStats.p50 < 3_500 && m.hedgeRate < 0.12 && m.ttftStats.p50 < 4_000) {
-      reasons.push(`常规上下文（<50K Token）首字 P50 仅 ${fmtSec(m.contextTiers.small.p50)}，响应流畅。`);
+      reasons.push(`常规上下文（<50K Token）首字 P50 仅 ${fmtSec(m.contextTiers.small.p50)}，非常流畅。`);
       reasons.push(
-        `超长上下文（>200K Token，共 ${m.contextTiers.large.count} 条）首字 P50 为 ${fmtSec(m.contextTiers.large.p50)}，属于正常大上下文 Prefill 耗时。`,
+        `超长上下文（>200K Token，共 ${m.contextTiers.large.count} 条）首字 P50 为 ${fmtSec(m.contextTiers.large.p50)}，属于正常大上下文计算时间。`,
       );
-      reasons.push(`号池并发充裕（${m.healthyCount} 健康号，并发 ${m.totalInFlight}${m.softCapacity > 0 ? ` / ${m.softCapacity}` : ""}，0 明显排队）。`);
+      reasons.push(`我们号池很充裕（${m.healthyCount} 号可用，并发 ${m.totalInFlight}${m.softCapacity > 0 ? ` / ${m.softCapacity}` : ""}）。`);
+      if (m.hedgedCount > 0) {
+        reasons.push(
+          `6s 智能对冲自动救回 ${m.hedgedCount} 条偶发慢请求（占总请求 ${(m.hedgeTotalRate * 100).toFixed(1)}%），没让首字变深红。`,
+        );
+      }
       return {
         code: "large_context_normal",
         severity: "info",
         owner: "workload",
-        ownerLabel: "大上下文正常计算",
-        headline: "整体流畅，慢首字主要来自 >200K 超长上下文",
-        summary: "号池健康且常规请求很快，长尾耗时由超大提示词 Prefill 引起，无需扩容或切号。",
+        ownerLabel: "常规不卡 · 仅超长上下文慢",
+        headline: "整体不卡，慢请求只是因为输入超过了 20 万 Token",
+        summary: "我们号池和官方都正常，长尾耗时来自超大上下文的正常计算。",
         reasons,
       };
     }
@@ -770,54 +778,58 @@ export class PerformanceMonitor {
     // 5. Mistral upstream slow / flaky
     if ((upstreamSlowSignals && (m.ttftStats.p50 >= 3_500 || m.ttftStats.p90 >= 9_000 || m.hedgeRate >= 0.1)) || shortPromptSlow) {
       reasons.push(
-        `号池本身充裕：${m.healthyCount} 个健康号、仅 ${m.coolingCount} 个冷却，当前并发 ${m.totalInFlight}${m.softCapacity > 0 ? ` / 软上限 ${m.softCapacity}（利用率 ${(m.poolUtilization * 100).toFixed(0)}%）` : ""}。`,
+        `我们号池不卡：${m.healthyCount} 个健康号、仅 ${m.coolingCount} 个冷却，并发 ${m.totalInFlight}${m.softCapacity > 0 ? ` / ${m.softCapacity}（利用率 ${(m.poolUtilization * 100).toFixed(0)}%）` : ""}。`,
       );
       if (m.kongStats.count >= 3) {
         reasons.push(
-          `Mistral 官方响应头实测耗时 P50 = ${fmtSec(m.kongStats.p50)} / P90 = ${fmtSec(m.kongStats.p90)}，而本机网络往返仅 ${fmtSec(m.netRttStats.p50)}。`,
+          `Mistral 官方自己处理就要 P50 = ${fmtSec(m.kongStats.p50)} / P90 = ${fmtSec(m.kongStats.p90)}，我们本机网络往返仅 ${fmtSec(m.netRttStats.p50)}。`,
         );
       }
       if (m.hedgedCount > 0) {
-        reasons.push(`窗口内 6s 对冲竞速触发并救回 ${m.hedgedCount} 条慢请求（占比 ${(m.hedgeRate * 100).toFixed(1)}%），说明官方节点存在明显抽风/假死。`);
+        reasons.push(
+          `窗口内 6s 对冲救回 ${m.hedgedCount} 条官方卡死请求（占总请求 ${(m.hedgeTotalRate * 100).toFixed(1)}%）。`,
+        );
       }
       if (m.capacity429Errors > 0 || m.upstream5xxErrors > 0) {
-        reasons.push(`上游返回 ${m.capacity429Errors} 次算力拥塞 429、${m.upstream5xxErrors} 次 5xx 错误。`);
+        reasons.push(`官方返回 ${m.capacity429Errors} 次算力拥塞 429、${m.upstream5xxErrors} 次 5xx 错误。`);
       }
       if (shortPromptSlow) {
-        reasons.push(`即便 <50K 短上下文首字 P50 也达到 ${fmtSec(m.contextTiers.small.p50)}，确认是官方整体变慢。`);
+        reasons.push(`连 <50K 短上下文首字 P50 都到了 ${fmtSec(m.contextTiers.small.p50)}，确认是官方整体变慢。`);
       }
       return {
         code: "upstream_slow",
         severity: "warn",
         owner: "upstream",
-        ownerLabel: "Mistral 官方上游慢",
-        headline: "当前变慢主要来自【Mistral 官方接口波动 / 假死】",
-        summary: "你的号池并发充裕、本地网络极快，但 Mistral 上游响应偏慢或出现偶发黑洞；6s 智能对冲正在兜底压低长尾。",
+        ownerLabel: "Mistral 官方卡",
+        headline: "现在偏卡，是【Mistral 官方慢 / 偶发抽风】，不是我们号池卡",
+        summary: "我们号池并发充裕、本机网络极快，慢耗时基本全出在 Mistral 官方那边。",
         reasons,
       };
     }
 
     // 6. All healthy!
     reasons.push(
-      `首字表现流畅：P50 = ${fmtSec(m.ttftStats.p50)}，P90 = ${fmtSec(m.ttftStats.p90)}，成功率 ${((1 - m.errorRate) * 100).toFixed(1)}%。`,
+      `当前不卡：整体首字 P50 = ${fmtSec(m.ttftStats.p50)}，P90 = ${fmtSec(m.ttftStats.p90)}，成功率 ${((1 - m.errorRate) * 100).toFixed(1)}%。`,
     );
     if (m.kongStats.count >= 3) {
-      reasons.push(`Mistral 官方处理 P50 = ${fmtSec(m.kongStats.p50)}，本机网络往返 P50 = ${fmtSec(m.netRttStats.p50)}。`);
+      reasons.push(`Mistral 官方耗时 P50 = ${fmtSec(m.kongStats.p50)}，我们本机网络往返仅 ${fmtSec(m.netRttStats.p50)}。`);
     }
     reasons.push(
-      `号池健康充裕：${m.healthyCount} 个健康号（${m.coolingCount} 冷却），当前在途并发 ${m.totalInFlight}${m.softCapacity > 0 ? ` / ${m.softCapacity}` : ""}，单号分布 ${m.minAccountInFlight}~${m.maxAccountInFlight}。`,
+      `我们号池充裕：${m.healthyCount} 个健康号（${m.coolingCount} 冷却），当前并发 ${m.totalInFlight}${m.softCapacity > 0 ? ` / ${m.softCapacity}` : ""}，单号分布 ${m.minAccountInFlight}~${m.maxAccountInFlight}。`,
     );
     if (m.hedgedCount > 0) {
-      reasons.push(`6s 智能对冲自动救回 ${m.hedgedCount} 条偶发慢请求，防止了长尾深红。`);
+      reasons.push(
+        `6s 智能对冲自动救回 ${m.hedgedCount} 条官方偶发慢请求（占总请求 ${(m.hedgeTotalRate * 100).toFixed(1)}%），没让首字变深红。`,
+      );
     }
 
     return {
       code: "healthy",
       severity: "success",
       owner: "healthy",
-      ownerLabel: "整体健康流畅",
-      headline: "号池与 Mistral 官方当前均处于健康流畅状态",
-      summary: `首字 P50 ${fmtSec(m.ttftStats.p50)}、P90 ${fmtSec(m.ttftStats.p90)}，号池负载均匀且无明显上游拥塞。`,
+      ownerLabel: "不卡 · 整体流畅",
+      headline: "当前不卡，我们号池和 Mistral 官方都很流畅",
+      summary: `首字 P50 ${fmtSec(m.ttftStats.p50)}、P90 ${fmtSec(m.ttftStats.p90)}，号池负载很轻，官方响应正常。`,
       reasons: reasons.filter(Boolean),
     };
   }
