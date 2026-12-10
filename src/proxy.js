@@ -1236,7 +1236,7 @@ async function handleStreamingChat({
       let streamError = "";
       let firstTokenMs = winningLeg.firstTokenMs;
       try {
-        if (winningLeg.reader && !winningLeg.streamDone) {
+        if (winningLeg.reader && !winningLeg.streamDone && !winningLeg.transformer.sentDone) {
           while (true) {
             const { done, value } = await winningLeg.reader.read();
             if (done) break;
@@ -1245,10 +1245,13 @@ async function handleStreamingChat({
               if (firstTokenMs === 0) firstTokenMs = Math.max(1, Date.now() - startedAt);
               res.write(out);
             }
+            if (winningLeg.transformer.sentDone) break;
           }
-          const tail = winningLeg.transformer.flush();
-          if (tail.length > 0 && !res.writableEnded) {
-            res.write(tail);
+          if (!winningLeg.transformer.sentDone) {
+            const tail = winningLeg.transformer.flush();
+            if (tail.length > 0 && !res.writableEnded) {
+              res.write(tail);
+            }
           }
         }
       } catch (err) {
@@ -1259,6 +1262,7 @@ async function handleStreamingChat({
         if (!res.writableEnded) res.end();
       }
 
+      const completedCleanly = winningLeg.transformer.sentDone || winningLeg.streamDone;
       const priced = calculateUsageCost(modelId, winningLeg.transformer.usage, storedModels);
       store.recordRequest({
         sessionId,
@@ -1267,7 +1271,7 @@ async function handleStreamingChat({
         proxyKeyId: authResult.keyId,
         model: modelId,
         stream: true,
-        status: streamError ? 502 : clientAbort.signal.aborted ? 499 : 200,
+        status: streamError ? 502 : clientAbort.signal.aborted && !completedCleanly ? 499 : 200,
         latencyMs: Date.now() - startedAt,
         firstTokenMs,
         inputTokens: priced.inputTokens,
