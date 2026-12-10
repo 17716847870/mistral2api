@@ -16,6 +16,8 @@ const state = {
   usageRecent: null,
   usageRecentPage: 1,
   usageRecentPageSize: 20,
+  monitorWindow: "5m",
+  monitor: null,
   keys: [],
   revealedKeyIds: new Set(),
   keysMeta: { staticKeyCount: 0, allowUnauthenticatedProxy: false },
@@ -26,11 +28,13 @@ const state = {
   accountTestGeneration: 0,
 };
 
-const AUTO_REFRESH_MS = Object.freeze({ accounts: 15_000, usage: 15_000, countdown: 1_000 });
-const autoRefreshTimers = { accounts: null, usage: null, countdown: null };
+const AUTO_REFRESH_MS = Object.freeze({ accounts: 15_000, usage: 15_000, monitor: 10_000, countdown: 1_000 });
+const autoRefreshTimers = { accounts: null, usage: null, monitor: null, countdown: null };
 let accountLoadPromise = null;
 let usageLoadInFlight = false;
 let usageLoadSequence = 0;
+let monitorLoadInFlight = false;
+let monitorLoadSequence = 0;
 
 /* --- Safe DOM & Formatting Helpers --------------------------------------- */
 
@@ -430,6 +434,11 @@ function startAutoRefresh() {
       void loadUsage({ silent: true, background: true });
     }
   }, AUTO_REFRESH_MS.usage);
+  autoRefreshTimers.monitor = window.setInterval(() => {
+    if (state.authenticated && state.activeTab === "monitor" && !document.hidden) {
+      void loadMonitor({ silent: true, background: true });
+    }
+  }, AUTO_REFRESH_MS.monitor);
   autoRefreshTimers.countdown = window.setInterval(() => {
     if (state.authenticated && state.activeTab === "accounts" && !document.hidden) {
       updateAccountCountdowns();
@@ -456,11 +465,13 @@ function updateAccountCountdowns() {
 function refreshActiveTab() {
   if (!state.authenticated || document.hidden) return;
   if (state.activeTab === "accounts") void loadOverviewAndAccounts({ silent: true });
+  if (state.activeTab === "monitor") void loadMonitor({ silent: true, background: true });
   if (state.activeTab === "usage") void loadUsage({ silent: true, background: true });
 }
 
 const PAGE_META = Object.freeze({
   accounts: { path: "/accounts", title: "账号池 · Mistral Vibe Gateway" },
+  monitor: { path: "/monitor", title: "性能监控 · Mistral Vibe Gateway" },
   models: { path: "/models", title: "模型目录 · Mistral Vibe Gateway" },
   usage: { path: "/usage", title: "用量与成本 · Mistral Vibe Gateway" },
   gateway: { path: "/gateway", title: "网关与设置 · Mistral Vibe Gateway" },
@@ -468,6 +479,7 @@ const PAGE_META = Object.freeze({
 
 function pageFromPath(pathname) {
   const norm = String(pathname || "/").replace(/\/+$/, "") || "/";
+  if (norm === "/monitor") return "monitor";
   if (norm === "/models") return "models";
   if (norm === "/usage") return "usage";
   if (norm === "/gateway") return "gateway";
@@ -499,6 +511,7 @@ function switchTab(tab, { historyMode = "push" } = {}) {
 
   if (page === "accounts") void loadOverviewAndAccounts();
   else if (!state.overview) void loadOverviewAndAccounts({ silent: true });
+  if (page === "monitor") void loadMonitor();
   if (page === "models") void loadModels();
   if (page === "usage") void loadUsage();
   if (page === "gateway") void loadGatewayTab();
@@ -1214,6 +1227,644 @@ async function runPkceSignIn() {
     showBanner(err.message, "error");
   } finally {
     startBtn.disabled = false;
+  }
+}
+
+/* --- Rendering: Performance Monitor Tab ---------------------------------- */
+
+function formatLatencyMs(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return "—";
+  if (n >= 10_000) return `${(n / 1000).toFixed(1)}s`;
+  if (n >= 1_000) return `${(n / 1000).toFixed(2)}s`;
+  return `${Math.round(n)}ms`;
+}
+
+function formatShortClock(ms) {
+  if (!ms || !Number.isFinite(ms)) return "—";
+  return new Date(ms).toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+function latencyClass(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n >= 10_000) return "monitor-latency-hot";
+  if (n >= 5_000) return "monitor-latency-warn";
+  if (n < 3_000) return "monitor-latency-ok";
+  return "";
+}
+
+function svgEl(tag, attrs = null, text = "") {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+    }
+  }
+  if (text) node.textContent = text;
+  return node;
+}
+
+function buildMonitorGauge(label, valueText, percent, tone = "") {
+  const pct = Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0));
+  return el(
+    "div",
+    { className: "monitor-gauge" },
+    el(
+      "div",
+      { className: "monitor-gauge-head" },
+      el("span", { className: "monitor-gauge-label" }, label),
+      el("span", { className: "monitor-gauge-val" }, valueText),
+    ),
+    el("progress", {
+      className: `monitor-progress${tone ? ` tone-${tone}` : ""}`,
+      max: "100",
+      value: String(Math.round(pct)),
+      "aria-label": `${label}: ${valueText}`,
+    }),
+  );
+}
+
+function renderMonitorTimeline(timeline = []) {
+  const wrap = $("monitor-timeline-wrap");
+  if (!wrap) return;
+  clearNode(wrap);
+
+  const hasData = timeline.some((p) => p.ttftP50 > 0 || p.ttftP90 > 0 || p.requests > 0);
+  if (!hasData) {
+    wrap.append(el("span", { className: "hint" }, "当前时间窗口内暂无流式首字趋势样本。"));
+    return;
+  }
+
+  const width = 720;
+  const height = 210;
+  const padL = 44;
+  const padR = 14;
+  const padT = 14;
+  const padB = 28;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+
+  let maxVal = 3_000;
+  for (const pt of timeline) {
+    maxVal = Math.max(maxVal, pt.ttftP90 || 0, pt.ttftP50 || 0, pt.kongP50 || 0);
+  }
+  // Round ceiling up to a clean second multiple
+  const ceilSec = Math.max(3, Math.ceil((maxVal / 1000) * 1.15));
+  const yMaxMs = ceilSec * 1000;
+
+  const svg = svgEl("svg", {
+    class: "monitor-chart-svg",
+    viewBox: `0 0 ${width} ${height}`,
+    role: "img",
+    "aria-label": "近时首字 P50、P90 与 Mistral 官方 Kong 耗时柱状趋势图",
+  });
+
+  // Horizontal grid lines (0%, 50%, 100%)
+  for (const frac of [0, 0.5, 1]) {
+    const y = padT + plotH * (1 - frac);
+    const labelSec = Math.round(ceilSec * frac * 10) / 10;
+    svg.appendChild(
+      svgEl("line", {
+        x1: padL,
+        y1: y.toFixed(1),
+        x2: width - padR,
+        y2: y.toFixed(1),
+        class: "monitor-grid-line",
+      }),
+    );
+    svg.appendChild(
+      svgEl(
+        "text",
+        {
+          x: padL - 6,
+          y: (y + 3).toFixed(1),
+          "text-anchor": "end",
+          class: "monitor-axis-label",
+        },
+        `${labelSec}s`,
+      ),
+    );
+  }
+
+  const n = timeline.length;
+  const slotW = plotW / Math.max(1, n);
+  const barW = Math.max(6, Math.min(26, slotW * 0.62));
+  const labelStep = n > 12 ? 3 : n > 7 ? 2 : 1;
+
+  for (let i = 0; i < n; i += 1) {
+    const pt = timeline[i];
+    const cx = padL + slotW * (i + 0.5);
+    const x = cx - barW / 2;
+
+    const toH = (ms) => (ms > 0 ? Math.max(2, (Math.min(ms, yMaxMs) / yMaxMs) * plotH) : 0);
+    const hP90 = toH(pt.ttftP90);
+    const hP50 = toH(pt.ttftP50);
+    const hKong = toH(pt.kongP50);
+
+    const g = svgEl("g");
+    const tip = `${formatShortClock(pt.bucketStart)} · ${pt.requests} 请求${pt.errors > 0 ? ` · ${pt.errors} 报错` : ""}\n首字 P50: ${formatLatencyMs(pt.ttftP50)} / P90: ${formatLatencyMs(pt.ttftP90)}\n官方 Kong P50: ${formatLatencyMs(pt.kongP50)}${pt.hedged > 0 ? `\n6s 对冲救回: ${pt.hedged}` : ""}`;
+    g.appendChild(svgEl("title", null, tip));
+
+    if (hP90 > 0) {
+      g.appendChild(
+        svgEl("rect", {
+          x: x.toFixed(1),
+          y: (padT + plotH - hP90).toFixed(1),
+          width: barW.toFixed(1),
+          height: hP90.toFixed(1),
+          rx: 3,
+          class: "monitor-bar-p90",
+        }),
+      );
+    }
+    if (hP50 > 0) {
+      g.appendChild(
+        svgEl("rect", {
+          x: (x + barW * 0.14).toFixed(1),
+          y: (padT + plotH - hP50).toFixed(1),
+          width: Math.max(4, barW * 0.72).toFixed(1),
+          height: hP50.toFixed(1),
+          rx: 2,
+          class: "monitor-bar-p50",
+        }),
+      );
+    }
+    if (hKong > 0) {
+      g.appendChild(
+        svgEl("rect", {
+          x: (x + barW * 0.34).toFixed(1),
+          y: (padT + plotH - hKong).toFixed(1),
+          width: Math.max(3, barW * 0.32).toFixed(1),
+          height: hKong.toFixed(1),
+          rx: 1.5,
+          class: "monitor-bar-kong",
+        }),
+      );
+    }
+    if (pt.errors > 0) {
+      g.appendChild(
+        svgEl("circle", {
+          cx: cx.toFixed(1),
+          cy: (padT + 5).toFixed(1),
+          r: 3,
+          class: "monitor-bar-err",
+        }),
+      );
+    }
+    svg.appendChild(g);
+
+    if (i % labelStep === 0 || i === n - 1) {
+      svg.appendChild(
+        svgEl(
+          "text",
+          {
+            x: cx.toFixed(1),
+            y: height - 8,
+            "text-anchor": "middle",
+            class: "monitor-axis-label",
+          },
+          formatShortClock(pt.bucketStart),
+        ),
+      );
+    }
+  }
+
+  wrap.appendChild(svg);
+}
+
+function renderMonitorProbe(probe) {
+  const panel = $("monitor-probe-panel");
+  const grid = $("monitor-probe-grid");
+  const meta = $("monitor-probe-meta");
+  if (!panel || !grid) return;
+
+  if (!probe || !Array.isArray(probe.results) || probe.results.length === 0) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  meta.textContent = `最近探测时间：${formatDateTime(probe.probedAt)}（GET /v1/models，不消耗 Token，不占用号池并发${probe.cached ? " · 10 秒防抖复用" : ""}）`;
+  clearNode(grid);
+
+  for (const r of probe.results) {
+    const toneChip = r.ok
+      ? r.totalMs >= 1_500
+        ? el("span", { className: "chip chip-warn" }, `偏慢 ${formatLatencyMs(r.totalMs)}`)
+        : el("span", { className: "chip chip-success" }, `正常 ${formatLatencyMs(r.totalMs)}`)
+      : el("span", { className: "chip chip-danger" }, r.error || "探测失败");
+
+    grid.append(
+      el(
+        "div",
+        { className: "monitor-probe-tile" },
+        el(
+          "div",
+          { className: "monitor-probe-head" },
+          el("strong", { className: "mono" }, r.outboundIp),
+          toneChip,
+        ),
+        el(
+          "div",
+          { className: "monitor-probe-nums" },
+          el("span", null, `总往返 ${formatLatencyMs(r.totalMs)}`),
+          el("span", null, `官方 Kong ${r.upstreamKongMs >= 0 ? formatLatencyMs(r.upstreamKongMs) : "—"}`),
+          el("span", null, `本机网络 ${r.netRttMs >= 0 ? formatLatencyMs(r.netRttMs) : "—"}`),
+        ),
+        el("span", { className: "hint" }, `测试账号：${r.accountName}`),
+      ),
+    );
+  }
+}
+
+function renderMonitor() {
+  const data = state.monitor;
+  if (!data) return;
+
+  const d = data.diagnosis || {};
+  const s = data.summary || {};
+  const p = data.poolHealth || {};
+  const sev = d.severity || "neutral";
+
+  // 1. Verdict banner
+  const card = $("monitor-verdict-card");
+  card.className = `card monitor-verdict monitor-verdict-${sev}`;
+  const badge = $("monitor-verdict-badge");
+  badge.className = `chip chip-${sev === "info" ? "warn" : sev}`;
+  badge.textContent = d.ownerLabel || "分析中";
+  $("monitor-verdict-headline").textContent = d.headline || "—";
+  $("monitor-verdict-summary").textContent = d.summary || "";
+  $("monitor-updated-at").textContent = `更新于 ${formatDateTime(data.generatedAt)}`;
+
+  const gauges = $("monitor-verdict-gauges");
+  clearNode(gauges);
+  const utilPct = p.softCapacity > 0 ? Math.min(100, (p.inFlight / p.softCapacity) * 100) : 0;
+  const utilTone = utilPct >= 80 ? "danger" : utilPct >= 55 ? "warn" : "";
+  const kongShare =
+    s.upstreamKongMs?.count > 0 && s.ttft?.p50 > 0
+      ? Math.min(100, (s.upstreamKongMs.p50 / s.ttft.p50) * 100)
+      : 0;
+  const under6sPct = (Number(s.under6sRate) || 0) * 100;
+  const under6sTone = under6sPct < 60 ? "danger" : under6sPct < 80 ? "warn" : "";
+
+  gauges.append(
+    buildMonitorGauge(
+      "号池并发饱和度（号池侧）",
+      p.softCapacity > 0 ? `${p.inFlight} / ${p.softCapacity} (${utilPct.toFixed(0)}%)` : `并发 ${p.inFlight}`,
+      utilPct,
+      utilTone,
+    ),
+    buildMonitorGauge(
+      "官方 Kong 耗时占比（官方侧）",
+      s.upstreamKongMs?.count > 0
+        ? `${formatLatencyMs(s.upstreamKongMs.p50)} (${kongShare.toFixed(0)}%)`
+        : "等待实时流样本",
+      kongShare,
+      kongShare >= 75 && (s.ttft?.p50 || 0) >= 3_500 ? "warn" : "accent",
+    ),
+    buildMonitorGauge(
+      "6 秒内出首字达成率",
+      s.streamOk > 0 ? `${under6sPct.toFixed(1)}%` : "—",
+      s.streamOk > 0 ? under6sPct : 0,
+      under6sTone,
+    ),
+  );
+
+  const reasonList = $("monitor-verdict-reasons");
+  clearNode(reasonList);
+  for (const text of d.reasons || []) {
+    reasonList.append(el("li", null, text));
+  }
+
+  // 2. Probe results if present
+  renderMonitorProbe(data.lastProbe);
+
+  // 3. 6 KPI Cards
+  const stats = $("monitor-stats");
+  clearNode(stats);
+  const ttft = s.ttft || {};
+  const kong = s.upstreamKongMs || {};
+  const envoy = s.upstreamEnvoyMs || {};
+  const net = s.netRttMs || {};
+  const overhead = s.failoverOverheadMs || {};
+  const smallTier = data.contextTiers?.small || {};
+
+  stats.append(
+    el(
+      "div",
+      { className: "stat-tile" },
+      el("span", { className: "stat-label" }, "端到端首字 P50 / P90"),
+      el("span", { className: "stat-value" }, `${formatLatencyMs(ttft.p50)} / ${formatLatencyMs(ttft.p90)}`),
+      el("span", { className: "hint" }, `P95 ${formatLatencyMs(ttft.p95)} · 最慢 ${formatLatencyMs(ttft.max)} · >30s 共 ${data.buckets?.gt30s || 0} 条`),
+    ),
+    el(
+      "div",
+      { className: "stat-tile" },
+      el("span", { className: "stat-label" }, "官方 Kong vs 本机网络"),
+      el(
+        "span",
+        { className: "stat-value" },
+        `${kong.count > 0 ? formatLatencyMs(kong.p50) : "—"} / ${net.count > 0 ? formatLatencyMs(net.p50) : "—"}`,
+      ),
+      el(
+        "span",
+        { className: "hint" },
+        `Envoy 推理 ${envoy.count > 0 ? formatLatencyMs(envoy.p50) : "—"} · 切号等待 P90 ${formatLatencyMs(overhead.p90)}`,
+      ),
+    ),
+    el(
+      "div",
+      { className: "stat-tile" },
+      el("span", { className: "stat-label" }, "号池并发与负载"),
+      el("span", { className: "stat-value" }, `${p.inFlight || 0} / ${p.softCapacity || "∞"}`),
+      el(
+        "span",
+        { className: "hint" },
+        `${p.healthy || 0} 可用 · ${p.coolingDown || 0} 冷却 · 单号并发 ${p.minAccountInFlight || 0}~${p.maxAccountInFlight || 0}`,
+      ),
+    ),
+    el(
+      "div",
+      { className: "stat-tile" },
+      el("span", { className: "stat-label" }, "6s 对冲救回 / 切号"),
+      el("span", { className: "stat-value" }, `${s.hedgedCount || 0} / ${s.totalFailovers || 0}`),
+      el(
+        "span",
+        { className: "hint" },
+        `对冲率 ${formatPercent(s.hedgeRate)} · 超时 ${s.timeoutErrors || 0} · 429 ${(s.rateLimitErrors || 0) + (s.capacity429Errors || 0)} · 5xx ${s.upstream5xxErrors || 0}`,
+      ),
+    ),
+    el(
+      "div",
+      { className: "stat-tile" },
+      el("span", { className: "stat-label" }, "窗口吞吐与成功率"),
+      el("span", { className: "stat-value" }, formatPercent(s.successRate)),
+      el(
+        "span",
+        { className: "hint" },
+        `${s.totalRequests || 0} 请求 (${s.rpm || 0} RPM) · 报错 ${s.realErrors || 0} · 取消 ${s.clientAborts || 0}`,
+      ),
+    ),
+    el(
+      "div",
+      { className: "stat-tile" },
+      el("span", { className: "stat-label" }, "平均上下文 / 缓存命中"),
+      el("span", { className: "stat-value" }, `${formatTokens(s.avgPromptTokens)} / ${formatPercent(s.cacheHitRate)}`),
+      el(
+        "span",
+        { className: "hint" },
+        `<50K 常规请求首字 P50：${smallTier.count > 0 ? formatLatencyMs(smallTier.p50) : "—"} (${smallTier.count || 0} 条)`,
+      ),
+    ),
+  );
+
+  // 4. Timeline chart
+  renderMonitorTimeline(data.timeline || []);
+
+  // 5. TTFT Buckets & Context tiers
+  const bucketsEl = $("monitor-buckets");
+  clearNode(bucketsEl);
+  const b = data.buckets || {};
+  const totalStreams = Math.max(1, s.streamOk || 0);
+  const bucketRows = [
+    { label: "< 3s", count: b.lt3s || 0, tone: "" },
+    { label: "3s ~ 6s", count: b.s3_6 || 0, tone: "" },
+    { label: "6s ~ 10s", count: b.s6_10 || 0, tone: "accent" },
+    { label: "10s ~ 15s", count: b.s10_15 || 0, tone: "warn" },
+    { label: "15s ~ 30s", count: b.s15_30 || 0, tone: "warn" },
+    { label: "> 30s", count: b.gt30s || 0, tone: "danger" },
+  ];
+  for (const row of bucketRows) {
+    const pct = s.streamOk > 0 ? (row.count / totalStreams) * 100 : 0;
+    bucketsEl.append(
+      el(
+        "div",
+        { className: "monitor-bucket-row" },
+        el("span", { className: "monitor-bucket-label" }, row.label),
+        el("progress", {
+          className: `monitor-progress${row.tone ? ` tone-${row.tone}` : ""}`,
+          max: "100",
+          value: String(Math.round(pct)),
+          "aria-label": `${row.label}: ${row.count} 条 (${pct.toFixed(1)}%)`,
+        }),
+        el("span", { className: "monitor-bucket-count" }, `${row.count} (${pct.toFixed(1)}%)`),
+      ),
+    );
+  }
+
+  const tiersBody = $("monitor-tiers-tbody");
+  clearNode(tiersBody);
+  const tiers = [
+    { name: "< 50K（常规）", stat: data.contextTiers?.small },
+    { name: "50K ~ 200K（中长）", stat: data.contextTiers?.medium },
+    { name: "> 200K（超长）", stat: data.contextTiers?.large },
+  ];
+  for (const item of tiers) {
+    const st = item.stat || {};
+    tiersBody.append(
+      el(
+        "tr",
+        null,
+        el("td", null, item.name),
+        el("td", { className: "tabular" }, String(st.count || 0)),
+        el("td", { className: `tabular ${latencyClass(st.p50)}` }, formatLatencyMs(st.p50)),
+        el("td", { className: `tabular ${latencyClass(st.p90)}` }, formatLatencyMs(st.p90)),
+        el("td", { className: "tabular" }, formatLatencyMs(st.max)),
+      ),
+    );
+  }
+
+  // 6. By Outbound IP table
+  const ipsBody = $("monitor-ips-tbody");
+  clearNode(ipsBody);
+  const ipRows = data.byOutboundIp || [];
+  if (ipRows.length === 0) {
+    ipsBody.append(el("tr", null, el("td", { colSpan: "6", className: "hint" }, "暂无出口 IP 样本")));
+  } else {
+    for (const r of ipRows) {
+      ipsBody.append(
+        el(
+          "tr",
+          null,
+          el("td", { className: "mono" }, r.outboundIp),
+          el("td", { className: "tabular" }, `${r.activeAccounts} 号 / 并发 ${r.inFlight}`),
+          el("td", { className: "tabular" }, String(r.requests)),
+          el(
+            "td",
+            { className: "tabular" },
+            el("span", { className: latencyClass(r.ttftP50) }, formatLatencyMs(r.ttftP50)),
+            " / ",
+            el("span", { className: latencyClass(r.ttftP90) }, formatLatencyMs(r.ttftP90)),
+          ),
+          el(
+            "td",
+            { className: "tabular" },
+            `${formatLatencyMs(r.kongP50)} / ${formatLatencyMs(r.netRttP50)}`,
+          ),
+          el(
+            "td",
+            { className: "tabular" },
+            r.errors > 0 ? el("span", { className: "chip chip-danger" }, `${r.errors} 错`) : el("span", { className: "hint" }, "0 错"),
+            " ",
+            r.hedged > 0 ? el("span", { className: "chip chip-warn" }, `${r.hedged} 对冲`) : null,
+          ),
+        ),
+      );
+    }
+  }
+
+  // 7. By Account table (slowest / errors first)
+  const accBody = $("monitor-accounts-tbody");
+  clearNode(accBody);
+  const accRows = data.byAccount || [];
+  if (accRows.length === 0) {
+    accBody.append(el("tr", null, el("td", { colSpan: "6", className: "hint" }, "当前窗口暂无账号样本")));
+  } else {
+    for (const r of accRows) {
+      accBody.append(
+        el(
+          "tr",
+          null,
+          el(
+            "td",
+            null,
+            el(
+              "div",
+              { className: "monitor-cell-stack" },
+              el("span", { title: r.accountName }, r.accountName),
+              r.outboundIp ? el("span", { className: "hint mono" }, r.outboundIp) : null,
+            ),
+          ),
+          el("td", { className: "tabular" }, String(r.inFlight || 0)),
+          el("td", { className: "tabular" }, String(r.requests)),
+          el(
+            "td",
+            { className: "tabular" },
+            el("span", { className: latencyClass(r.ttftP50) }, formatLatencyMs(r.ttftP50)),
+            " / ",
+            el("span", { className: latencyClass(r.ttftP90) }, formatLatencyMs(r.ttftP90)),
+          ),
+          el("td", { className: "tabular" }, formatLatencyMs(r.kongP50)),
+          el(
+            "td",
+            null,
+            r.cooling
+              ? el("span", { className: "chip chip-danger", title: r.coolingReason }, "冷却中")
+              : r.errors > 0
+                ? el("span", { className: "chip chip-danger" }, `${r.errors} 错`)
+                : r.hedged > 0
+                  ? el("span", { className: "chip chip-warn" }, `${r.hedged} 对冲`)
+                  : el("span", { className: "chip chip-success" }, "正常"),
+          ),
+        ),
+      );
+    }
+  }
+
+  // 8. Recent slow / hedged / error requests table
+  const slowBody = $("monitor-slow-tbody");
+  clearNode(slowBody);
+  const slowRows = data.slowRequests || [];
+  if (slowRows.length === 0) {
+    slowBody.append(el("tr", null, el("td", { colSpan: "8", className: "hint" }, "当前窗口无 ≥6s 慢请求、对冲或异常记录。")));
+  } else {
+    for (const r of slowRows) {
+      const cachePct = r.promptTokens > 0 ? `${((r.cacheReadTokens / r.promptTokens) * 100).toFixed(0)}%` : "—";
+      const statusChip =
+        r.status >= 200 && r.status < 300
+          ? el("span", { className: "chip chip-success" }, String(r.status))
+          : el("span", { className: "chip chip-danger" }, String(r.status || "ERR"));
+      const tags = [];
+      if (r.hedged) tags.push(el("span", { className: "chip chip-warn" }, "6s对冲胜出"));
+      if (r.failovers > 0) tags.push(el("span", { className: "chip chip-warn" }, `切号×${r.failovers}`));
+      if (r.error) tags.push(el("span", { className: "hint", title: r.error }, r.error.slice(0, 60)));
+      if (tags.length === 0 && r.promptTokens > 200_000) {
+        tags.push(el("span", { className: "chip chip-neutral" }, "超长上下文"));
+      }
+      if (tags.length === 0) {
+        tags.push(
+          el(
+            "span",
+            { className: "hint" },
+            r.upstreamKongMs >= 5_000 ? "官方上游慢" : "单次响应慢",
+          ),
+        );
+      }
+
+      slowBody.append(
+        el(
+          "tr",
+          null,
+          el("td", { className: "mono tabular" }, formatDateTime(r.at)),
+          el("td", null, statusChip),
+          el(
+            "td",
+            null,
+            el(
+              "div",
+              { className: "monitor-cell-stack" },
+              el("span", null, r.accountName || "—"),
+              r.outboundIp ? el("span", { className: "hint mono" }, r.outboundIp) : null,
+            ),
+          ),
+          el("td", { className: "tabular" }, `${formatTokens(r.promptTokens)} (${cachePct})`),
+          el("td", { className: `tabular ${latencyClass(r.ttftMs)}` }, formatLatencyMs(r.ttftMs)),
+          el(
+            "td",
+            { className: `tabular ${latencyClass(r.upstreamKongMs)}` },
+            r.upstreamKongMs >= 0 ? formatLatencyMs(r.upstreamKongMs) : "—",
+          ),
+          el(
+            "td",
+            { className: "tabular" },
+            `${r.netRttMs >= 0 ? formatLatencyMs(r.netRttMs) : "—"} / ${r.failoverOverheadMs > 0 ? formatLatencyMs(r.failoverOverheadMs) : "0ms"}`,
+          ),
+          el("td", null, ...tags),
+        ),
+      );
+    }
+  }
+}
+
+async function loadMonitor({ silent = false, forceRefresh = false, background = false } = {}) {
+  if (background && monitorLoadInFlight) return;
+  monitorLoadInFlight = true;
+  const seq = ++monitorLoadSequence;
+  const refreshSuffix = forceRefresh ? "&refresh=1" : "";
+  try {
+    const res = await api(`/api/monitor?window=${encodeURIComponent(state.monitorWindow)}${refreshSuffix}`);
+    if (seq !== monitorLoadSequence) return;
+    state.monitor = res;
+    renderMonitor();
+  } catch (err) {
+    if (!silent) showBanner(err.message, "error");
+  } finally {
+    monitorLoadInFlight = false;
+  }
+}
+
+async function runMonitorProbe() {
+  const btn = $("btn-monitor-probe");
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = "探测中…";
+  try {
+    const res = await api("/api/monitor/probe", { method: "POST" });
+    if (state.monitor) {
+      state.monitor.lastProbe = { probedAt: res.probedAt, results: res.results, cached: res.cached };
+    }
+    renderMonitorProbe(res);
+    const okCount = (res.results || []).filter((r) => r.ok).length;
+    showBanner(`已完成 ${res.results?.length || 0} 条出口探测（${okCount} 条正常，0 Token 消耗）。`);
+  } catch (err) {
+    showBanner(err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "探测出口延迟";
   }
 }
 
@@ -2147,6 +2798,19 @@ function wireEvents() {
     state.usageRecentPage = 1;
     void loadUsage();
   });
+
+  // Performance Monitor tab
+  for (const btn of document.querySelectorAll("[data-monitor-window]")) {
+    btn.addEventListener("click", () => {
+      state.monitorWindow = btn.dataset.monitorWindow || "5m";
+      for (const b of document.querySelectorAll("[data-monitor-window]")) {
+        b.setAttribute("aria-pressed", String(b === btn));
+      }
+      void loadMonitor();
+    });
+  }
+  $("btn-refresh-monitor").addEventListener("click", () => void loadMonitor({ forceRefresh: true }));
+  $("btn-monitor-probe").addEventListener("click", () => void runMonitorProbe());
 
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) refreshActiveTab();

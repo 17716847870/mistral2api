@@ -10,6 +10,7 @@ import { closeHttpClient } from "./http-client.js";
 import { PkceManager } from "./pkce.js";
 import { AccountPool } from "./pool.js";
 import { handleOpenAiChatCompletions, handleOpenAiModels } from "./proxy.js";
+import { PerformanceMonitor } from "./telemetry.js";
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PUBLIC_DIR = path.join(ROOT_DIR, "public");
@@ -21,6 +22,8 @@ const STATIC_ASSETS = new Map([
   ["/index.html", INDEX_ASSET],
   ["/accounts", INDEX_ASSET],
   ["/accounts/", INDEX_ASSET],
+  ["/monitor", INDEX_ASSET],
+  ["/monitor/", INDEX_ASSET],
   ["/models", INDEX_ASSET],
   ["/models/", INDEX_ASSET],
   ["/usage", INDEX_ASSET],
@@ -150,6 +153,15 @@ export function createGatewayApp(config, options = {}) {
           consoleBase: options.pkceConsoleBase,
         }));
   const adminCache = options.adminCache ?? new AdminResponseCache();
+  const monitor =
+    options.monitor ??
+    (options.adminProxyTarget
+      ? null
+      : (() => {
+          const m = new PerformanceMonitor();
+          m.seedFromStore(store);
+          return m;
+        })());
   const adminProxyTarget = options.adminProxyTarget ?? null;
   const adminOnly = options.adminOnly === true;
   const hedgeDelayMs = options.hedgeDelayMs;
@@ -194,6 +206,7 @@ export function createGatewayApp(config, options = {}) {
           auth,
           pool,
           pkce,
+          monitor,
           body,
           startedAt,
           adminCache,
@@ -246,7 +259,7 @@ export function createGatewayApp(config, options = {}) {
             return;
           }
           let body = await readJsonBody(req, config.maxBodyBytes);
-          const proxyCtx = { config, store, pool, auth, authResult, body, hedgeDelayMs };
+          const proxyCtx = { config, store, pool, auth, authResult, monitor, body, hedgeDelayMs };
           body = null;
           await handleOpenAiChatCompletions(req, res, proxyCtx);
           return;
@@ -275,6 +288,7 @@ export function createGatewayApp(config, options = {}) {
           auth,
           pool,
           pkce,
+          monitor,
           body,
           startedAt,
           adminCache,
@@ -326,6 +340,7 @@ export function createGatewayApp(config, options = {}) {
     auth,
     pool,
     pkce,
+    monitor,
     config,
     adminCache,
     async start(listenHost = config.host, listenPort = config.port) {

@@ -7,6 +7,7 @@ import { APP_NAME, APP_VERSION } from "./config.js";
 import { GatewayStore, normalizeQueuedRequest, sha256Hex } from "./db.js";
 import { PkceManager } from "./pkce.js";
 import { AccountPool } from "./pool.js";
+import { PerformanceMonitor } from "./telemetry.js";
 
 const WORKER_METRICS_FLUSH_MS = 500;
 const WORKER_METRICS_THRESHOLD = 128;
@@ -61,6 +62,7 @@ export class WorkerMirrorStore {
     this.disabledModelIds = new Set();
 
     this.pendingRequests = [];
+    this.pendingPerfSamples = [];
     this.dirtyLastUsedAccounts = new Map();
     this.dirtyLastUsedProxyKeys = new Map();
 
@@ -221,9 +223,15 @@ export class WorkerMirrorStore {
     }
   }
 
+  recordPerfSample(sample) {
+    if (!sample || typeof sample !== "object") return;
+    this.pendingPerfSamples.push(sample);
+  }
+
   drainMetricsBatch() {
     if (
       this.pendingRequests.length === 0 &&
+      this.pendingPerfSamples.length === 0 &&
       this.dirtyLastUsedAccounts.size === 0 &&
       this.dirtyLastUsedProxyKeys.size === 0
     ) {
@@ -231,10 +239,12 @@ export class WorkerMirrorStore {
     }
     const batch = {
       requests: this.pendingRequests,
+      perfSamples: this.pendingPerfSamples,
       touchedAccounts: [...this.dirtyLastUsedAccounts.entries()],
       touchedProxyKeys: [...this.dirtyLastUsedProxyKeys.entries()],
     };
     this.pendingRequests = [];
+    this.pendingPerfSamples = [];
     this.dirtyLastUsedAccounts = new Map();
     this.dirtyLastUsedProxyKeys = new Map();
     return batch;
@@ -325,12 +335,15 @@ export async function runClusterPrimary(config, options = {}) {
     },
   });
   const pkce = new PkceManager(store, pool, { consoleBase: options.pkceConsoleBase });
+  const monitor = new PerformanceMonitor();
+  monitor.seedFromStore(store);
 
   const adminApp = createGatewayApp(config, {
     store,
     auth,
     pool,
     pkce,
+    monitor,
     adminCache,
     startedAt,
     adminOnly: true,
@@ -411,6 +424,9 @@ export async function runClusterPrimary(config, options = {}) {
       if (msg.type === "metrics_batch") {
         if (Array.isArray(msg.requests) && msg.requests.length > 0) {
           store.recordRequestBatch(msg.requests);
+        }
+        if (Array.isArray(msg.perfSamples) && msg.perfSamples.length > 0) {
+          monitor.recordBatch(msg.perfSamples);
         }
         if (Array.isArray(msg.touchedAccounts)) {
           for (const [accId, ts] of msg.touchedAccounts) {
@@ -742,6 +758,11 @@ export async function runClusterWorker(config) {
     store,
     auth,
     pool,
+    monitor: {
+      record(sample) {
+        store.recordPerfSample(sample);
+      },
+    },
     startedAt,
     adminProxyTarget: {
       hostname: "127.0.0.1",

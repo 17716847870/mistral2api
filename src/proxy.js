@@ -12,6 +12,7 @@ import {
   prepareMistralPayload,
   transformNonStreamingResponse,
 } from "./mistral-wire.js";
+import { extractUpstreamLatencyHeaders } from "./telemetry.js";
 
 export const DEFAULT_STREAM_HEDGE_DELAY_MS = 6_000;
 const MAX_STREAM_HEDGE_LEGS = 3;
@@ -240,9 +241,24 @@ export async function handleOpenAiModels(req, res, { store, auth }) {
  * multi-account pooling, dynamic candidate reselection, 6s smart hedged streaming
  * race, session-sticky affinity, automatic failover, and SQLite usage logging.
  */
+function classifyFailureKind(status, code = "", reason = "") {
+  const c = String(code || "").toLowerCase();
+  const r = String(reason || "").toUpperCase();
+  if (status === 499) return "client_abort";
+  if (c.includes("timeout")) return "timeout";
+  if (status === 429) return r.includes("CAPACITY") || c.includes("capacity") ? "capacity_429" : "rate_limit";
+  if (status === 402) return "quota_402";
+  if (status >= 400 && status < 500) return "client_4xx";
+  if (status >= 500) return c.includes("transport") ? "transport" : "upstream_5xx";
+  return "transport";
+}
+
 export async function handleOpenAiChatCompletions(req, res, ctx) {
-  const { config = null, store, pool, auth, authResult: preAuth = null, hedgeDelayMs } = ctx;
+  const { config = null, store, pool, auth, authResult: preAuth = null, monitor = null, hedgeDelayMs } = ctx;
   const startedAt = Date.now();
+  const emitPerf = (sample) => {
+    monitor?.record?.(sample);
+  };
   const authResult = preAuth ?? auth.authenticateProxy(req);
   if (!authResult.ok) {
     sendOpenAiError(res, authResult.status, authResult.error, {
@@ -334,6 +350,15 @@ export async function handleOpenAiChatCompletions(req, res, ctx) {
       latencyMs: Date.now() - startedAt,
       error: errMsg,
     });
+    emitPerf({
+      at: Date.now(),
+      status,
+      stream: isStream,
+      model: modelId,
+      latencyMs: Date.now() - startedAt,
+      failureKind: isQuota ? "quota_402" : isRateLimit ? "rate_limit" : "upstream_5xx",
+      error: errMsg,
+    });
     sendOpenAiError(res, status, errMsg, {
       type: errType,
       code: "pool_unavailable",
@@ -411,6 +436,7 @@ export async function handleOpenAiChatCompletions(req, res, ctx) {
         store,
         pool,
         authResult,
+        emitPerf,
         modelId,
         storedModels,
         settings,
@@ -433,6 +459,7 @@ export async function handleOpenAiChatCompletions(req, res, ctx) {
       store,
       pool,
       authResult,
+      emitPerf,
       modelId,
       storedModels,
       settings,
@@ -462,6 +489,7 @@ async function handleNonStreamingChat({
   store,
   pool,
   authResult,
+  emitPerf,
   modelId,
   storedModels,
   settings,
@@ -478,6 +506,7 @@ async function handleNonStreamingChat({
   let failovers = 0;
   let attemptsExecuted = 0;
   let lastAccount = null;
+  let lastOutboundIp = "";
   let lastFailure = { status: 502, message: "Upstream request failed", type: "api_error", code: "upstream_error" };
 
   while (attemptsExecuted < attemptLimit) {
@@ -539,10 +568,15 @@ async function handleNonStreamingChat({
 
     const signal = AbortSignal.any([clientAbort.signal, attemptAbort.signal]);
     const localAddress = resolveAccountOutboundIp(account, config);
+    lastOutboundIp = localAddress;
+    const attemptStartedAt = Date.now();
 
     pool.acquireAccount(account.id);
     try {
       let upstream;
+      let headersMs = 0;
+      let upstreamKongMs = -1;
+      let upstreamEnvoyMs = -1;
       try {
         upstream = await upstreamFetch(url, {
           method: "POST",
@@ -551,9 +585,14 @@ async function handleNonStreamingChat({
           signal,
           localAddress,
         });
+        headersMs = Math.max(1, Date.now() - attemptStartedAt);
+        const hdrLat = extractUpstreamLatencyHeaders(upstream.headers);
+        upstreamKongMs = hdrLat.upstreamKongMs;
+        upstreamEnvoyMs = hdrLat.upstreamEnvoyMs;
       } catch (err) {
         clearFtTimer();
         if (clientAbort.signal.aborted) {
+          const latencyMs = Date.now() - startedAt;
           store.recordRequest({
             sessionId,
             accountId: account.id,
@@ -562,8 +601,21 @@ async function handleNonStreamingChat({
             model: modelId,
             stream: false,
             status: 499,
-            latencyMs: Date.now() - startedAt,
+            latencyMs,
             error: "Client closed connection",
+          });
+          emitPerf({
+            at: Date.now(),
+            status: 499,
+            stream: false,
+            model: modelId,
+            accountId: account.id,
+            accountName: account.name,
+            outboundIp: localAddress,
+            failovers,
+            attempts: attemptsExecuted,
+            latencyMs,
+            failureKind: "client_abort",
           });
           return;
         }
@@ -610,6 +662,7 @@ async function handleNonStreamingChat({
           continue;
         }
 
+        const latencyMs = Date.now() - startedAt;
         store.recordRequest({
           sessionId,
           accountId: account.id,
@@ -618,7 +671,24 @@ async function handleNonStreamingChat({
           model: modelId,
           stream: false,
           status: upstream.status,
-          latencyMs: Date.now() - startedAt,
+          latencyMs,
+          error: lastFailure.message,
+        });
+        emitPerf({
+          at: Date.now(),
+          status: upstream.status,
+          stream: false,
+          model: modelId,
+          accountId: account.id,
+          accountName: account.name,
+          outboundIp: localAddress,
+          headersMs,
+          upstreamKongMs,
+          upstreamEnvoyMs,
+          failovers,
+          attempts: attemptsExecuted,
+          latencyMs,
+          failureKind: classifyFailureKind(upstream.status, lastFailure.code, outcome.reason),
           error: lastFailure.message,
         });
         sendOpenAiError(res, lastFailure.status, lastFailure.message, {
@@ -676,6 +746,7 @@ async function handleNonStreamingChat({
         reasoningOutputMode: settings.reasoningOutputMode,
       });
       const priced = calculateUsageCost(modelId, usage, storedModels);
+      const latencyMs = Date.now() - startedAt;
       store.recordRequest({
         sessionId,
         accountId: account.id,
@@ -684,13 +755,31 @@ async function handleNonStreamingChat({
         model: modelId,
         stream: false,
         status: 200,
-        latencyMs: Date.now() - startedAt,
+        latencyMs,
         inputTokens: priced.inputTokens,
         cacheReadTokens: priced.cacheReadTokens,
         outputTokens: priced.outputTokens,
         totalTokens: priced.totalTokens,
         costUsd: priced.costUsd,
         unpricedTokens: priced.unpricedTokens,
+      });
+      emitPerf({
+        at: Date.now(),
+        status: 200,
+        stream: false,
+        model: modelId,
+        accountId: account.id,
+        accountName: account.name,
+        outboundIp: localAddress,
+        headersMs,
+        upstreamKongMs,
+        upstreamEnvoyMs,
+        failovers,
+        attempts: attemptsExecuted,
+        latencyMs,
+        inputTokens: priced.inputTokens,
+        cacheReadTokens: priced.cacheReadTokens,
+        outputTokens: priced.outputTokens,
       });
       res.writeHead(200, {
         "content-type": "application/json; charset=utf-8",
@@ -711,6 +800,7 @@ async function handleNonStreamingChat({
     }
   }
 
+  const finalLatencyMs = Date.now() - startedAt;
   store.recordRequest({
     sessionId,
     accountId: lastAccount?.id ?? "",
@@ -719,7 +809,21 @@ async function handleNonStreamingChat({
     proxyKeyId: authResult.keyId,
     stream: false,
     status: lastFailure.status,
-    latencyMs: Date.now() - startedAt,
+    latencyMs: finalLatencyMs,
+    error: lastFailure.message,
+  });
+  emitPerf({
+    at: Date.now(),
+    status: lastFailure.status,
+    stream: false,
+    model: modelId,
+    accountId: lastAccount?.id ?? "",
+    accountName: lastAccount?.name ?? "",
+    outboundIp: lastOutboundIp,
+    failovers,
+    attempts: attemptsExecuted,
+    latencyMs: finalLatencyMs,
+    failureKind: classifyFailureKind(lastFailure.status, lastFailure.code),
     error: lastFailure.message,
   });
   sendOpenAiError(res, lastFailure.status, lastFailure.message, {
@@ -734,6 +838,7 @@ async function handleStreamingChat({
   store,
   pool,
   authResult,
+  emitPerf,
   modelId,
   storedModels,
   settings,
@@ -761,6 +866,7 @@ async function handleStreamingChat({
   let attemptsLaunched = 0;
   let failovers = 0;
   let lastAccount = null;
+  let lastOutboundIp = "";
   let lastFailure = { status: 502, message: "Upstream request failed", type: "api_error", code: "upstream_error" };
 
   let winner = null;
@@ -920,6 +1026,8 @@ async function handleStreamingChat({
     };
     const signal = AbortSignal.any([clientAbort.signal, leg.abort.signal]);
     const localAddress = resolveAccountOutboundIp(account, config);
+    leg.outboundIp = localAddress;
+    lastOutboundIp = localAddress;
 
     try {
       let upstream;
@@ -931,6 +1039,10 @@ async function handleStreamingChat({
           signal,
           localAddress,
         });
+        leg.headersMs = Math.max(1, Date.now() - leg.startedAt);
+        const hdrLat = extractUpstreamLatencyHeaders(upstream.headers);
+        leg.upstreamKongMs = hdrLat.upstreamKongMs;
+        leg.upstreamEnvoyMs = hdrLat.upstreamEnvoyMs;
       } catch (err) {
         if (leg.canceledByWin || winner || settled) return;
         if (clientAbort.signal.aborted) {
@@ -1070,8 +1182,10 @@ async function handleStreamingChat({
       }
 
       // First leg to emit meaningful output wins synchronously and cancels losing legs!
+      const nowWin = Date.now();
       leg.firstChunkOut = firstChunkOut;
-      leg.firstTokenMs = firstTokenMs || Math.max(1, Date.now() - startedAt);
+      leg.firstTokenMs = firstTokenMs || Math.max(1, nowWin - startedAt);
+      leg.winnerTtftMs = Math.max(1, nowWin - leg.startedAt);
       leg.streamDone = streamDone;
       winner = leg;
       cancelAllOtherLegs(leg);
@@ -1130,6 +1244,11 @@ async function handleStreamingChat({
       transformer: null,
       firstChunkOut: "",
       firstTokenMs: 0,
+      winnerTtftMs: 0,
+      headersMs: 0,
+      upstreamKongMs: -1,
+      upstreamEnvoyMs: -1,
+      outboundIp: "",
       streamDone: false,
       clearFtTimer() {
         if (this.ftTimer !== null) {
@@ -1263,6 +1382,8 @@ async function handleStreamingChat({
       }
 
       const completedCleanly = winningLeg.transformer.sentDone || winningLeg.streamDone;
+      const finalStatus = streamError ? 502 : clientAbort.signal.aborted && !completedCleanly ? 499 : 200;
+      const finalLatencyMs = Date.now() - startedAt;
       const priced = calculateUsageCost(modelId, winningLeg.transformer.usage, storedModels);
       store.recordRequest({
         sessionId,
@@ -1271,8 +1392,8 @@ async function handleStreamingChat({
         proxyKeyId: authResult.keyId,
         model: modelId,
         stream: true,
-        status: streamError ? 502 : clientAbort.signal.aborted && !completedCleanly ? 499 : 200,
-        latencyMs: Date.now() - startedAt,
+        status: finalStatus,
+        latencyMs: finalLatencyMs,
         firstTokenMs,
         inputTokens: priced.inputTokens,
         cacheReadTokens: priced.cacheReadTokens,
@@ -1280,6 +1401,29 @@ async function handleStreamingChat({
         totalTokens: priced.totalTokens,
         costUsd: priced.costUsd,
         unpricedTokens: priced.unpricedTokens,
+        error: streamError,
+      });
+      emitPerf({
+        at: Date.now(),
+        status: finalStatus,
+        stream: true,
+        model: modelId,
+        accountId: winningLeg.account.id,
+        accountName: winningLeg.account.name,
+        outboundIp: winningLeg.outboundIp,
+        ttftMs: firstTokenMs,
+        winnerTtftMs: winningLeg.winnerTtftMs,
+        headersMs: winningLeg.headersMs,
+        upstreamKongMs: winningLeg.upstreamKongMs,
+        upstreamEnvoyMs: winningLeg.upstreamEnvoyMs,
+        failovers,
+        hedged: winningLeg.isHedge,
+        attempts: attemptsLaunched,
+        latencyMs: finalLatencyMs,
+        inputTokens: priced.inputTokens,
+        cacheReadTokens: priced.cacheReadTokens,
+        outputTokens: priced.outputTokens,
+        failureKind: finalStatus === 200 ? "" : finalStatus === 499 ? "client_abort" : "transport",
         error: streamError,
       });
       return;
@@ -1296,6 +1440,7 @@ async function handleStreamingChat({
 
   // Case 2: Client disconnected before any leg succeeded
   if (clientDisconnected || clientAbort.signal.aborted) {
+    const abortLatencyMs = Date.now() - startedAt;
     store.recordRequest({
       sessionId,
       accountId: lastAccount?.id ?? "",
@@ -1304,14 +1449,28 @@ async function handleStreamingChat({
       model: modelId,
       stream: true,
       status: 499,
-      latencyMs: Date.now() - startedAt,
+      latencyMs: abortLatencyMs,
       error: "Client closed connection",
+    });
+    emitPerf({
+      at: Date.now(),
+      status: 499,
+      stream: true,
+      model: modelId,
+      accountId: lastAccount?.id ?? "",
+      accountName: lastAccount?.name ?? "",
+      outboundIp: lastOutboundIp,
+      failovers,
+      attempts: attemptsLaunched,
+      latencyMs: abortLatencyMs,
+      failureKind: "client_abort",
     });
     return;
   }
 
   // Case 3: Non-retryable upstream client error (e.g., HTTP 400)
   if (fatalClientError) {
+    const fatalLatencyMs = Date.now() - startedAt;
     store.recordRequest({
       sessionId,
       accountId: fatalClientError.account.id,
@@ -1320,7 +1479,21 @@ async function handleStreamingChat({
       model: modelId,
       stream: true,
       status: fatalClientError.status,
-      latencyMs: Date.now() - startedAt,
+      latencyMs: fatalLatencyMs,
+      error: fatalClientError.failure.message,
+    });
+    emitPerf({
+      at: Date.now(),
+      status: fatalClientError.status,
+      stream: true,
+      model: modelId,
+      accountId: fatalClientError.account.id,
+      accountName: fatalClientError.account.name,
+      outboundIp: lastOutboundIp,
+      failovers,
+      attempts: attemptsLaunched,
+      latencyMs: fatalLatencyMs,
+      failureKind: classifyFailureKind(fatalClientError.status, fatalClientError.failure.code),
       error: fatalClientError.failure.message,
     });
     sendOpenAiError(res, fatalClientError.failure.status, fatalClientError.failure.message, {
@@ -1331,6 +1504,7 @@ async function handleStreamingChat({
   }
 
   // Case 4: All failover / hedged attempts failed
+  const failedLatencyMs = Date.now() - startedAt;
   store.recordRequest({
     sessionId,
     accountId: lastAccount?.id ?? "",
@@ -1339,7 +1513,21 @@ async function handleStreamingChat({
     proxyKeyId: authResult.keyId,
     stream: true,
     status: lastFailure.status,
-    latencyMs: Date.now() - startedAt,
+    latencyMs: failedLatencyMs,
+    error: lastFailure.message,
+  });
+  emitPerf({
+    at: Date.now(),
+    status: lastFailure.status,
+    stream: true,
+    model: modelId,
+    accountId: lastAccount?.id ?? "",
+    accountName: lastAccount?.name ?? "",
+    outboundIp: lastOutboundIp,
+    failovers,
+    attempts: attemptsLaunched,
+    latencyMs: failedLatencyMs,
+    failureKind: classifyFailureKind(lastFailure.status, lastFailure.code),
     error: lastFailure.message,
   });
   sendOpenAiError(res, lastFailure.status, lastFailure.message, {

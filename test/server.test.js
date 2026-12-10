@@ -191,7 +191,12 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
         }
 
         if (jsonBody.stream) {
-          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "x-kong-upstream-latency": "42",
+            "x-kong-proxy-latency": "3",
+            "x-envoy-upstream-service-time": "28",
+          });
           res.write(
             'data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","model":"deepseek-v4-1-flash-1017","choices":[{"index":0,"delta":{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"thinking..."}]}]}}]}\n\n',
           );
@@ -270,14 +275,14 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
     assert.equal(health.ok, true);
     assert.equal(health.pool.total, 0);
 
-    for (const routePath of ["/", "/accounts", "/accounts/", "/models", "/usage", "/gateway"]) {
+    for (const routePath of ["/", "/accounts", "/accounts/", "/monitor", "/monitor/", "/models", "/usage", "/gateway"]) {
       const htmlRes = await fetch(`${appBase}${routePath}`);
       assert.equal(htmlRes.status, 200, `expected 200 for ${routePath}`);
       assert.match(htmlRes.headers.get("content-security-policy") || "", /script-src 'self'/);
       const html = await htmlRes.text();
       assert.ok(html.includes("Mistral Vibe Gateway"));
       assert.ok(html.includes('id="toast-region"'));
-      assert.ok(html.includes('href="/accounts"') && html.includes('href="/models"') && html.includes('href="/usage"') && html.includes('href="/gateway"'));
+      assert.ok(html.includes('href="/accounts"') && html.includes('href="/monitor"') && html.includes('href="/models"') && html.includes('href="/usage"') && html.includes('href="/gateway"'));
     }
   });
 
@@ -742,6 +747,23 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
     assert.equal(dynRes.headers.get("x-mistral-vibe-failovers"), "1");
     await dynRes.text();
     mockState.stallStreamKey = "";
+
+    // 18. Real-time Performance Monitor endpoint & 0-token egress probe
+    const mon = await fetch(`${appBase}/api/monitor?window=5m&refresh=1`, { headers: { cookie } }).then((r) => r.json());
+    assert.equal(mon.ok, true);
+    assert.equal(mon.window, "5m");
+    assert.ok(mon.diagnosis && typeof mon.diagnosis.headline === "string");
+    assert.ok(mon.summary.totalRequests >= 4);
+    assert.equal(mon.summary.upstreamKongMs.p50, 45);
+    assert.equal(mon.summary.upstreamEnvoyMs.p50, 28);
+    assert.ok(Array.isArray(mon.timeline) && mon.timeline.length >= 5);
+
+    const probe1Res = await fetch(`${appBase}/api/monitor/probe`, { method: "POST", headers: adminHeaders }).then((r) => r.json());
+    assert.equal(probe1Res.ok, true);
+    assert.ok(Array.isArray(probe1Res.results) && probe1Res.results.length >= 1);
+    assert.equal(probe1Res.results[0].ok, true);
+    const probe2Res = await fetch(`${appBase}/api/monitor/probe`, { method: "POST", headers: adminHeaders }).then((r) => r.json());
+    assert.equal(probe2Res.cached, true);
   });
 
   it("races hedged streaming legs cleanly and disables hedging when pool is saturated", async () => {

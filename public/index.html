@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>Mistral Vibe Gateway</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/styles.css?v=9">
+  <link rel="stylesheet" href="/styles.css?v=10">
 </head>
 <body>
   <div id="live-status" class="visually-hidden" role="status" aria-live="polite"></div>
@@ -74,6 +74,7 @@
 
         <nav class="site-nav" aria-label="控制台主导航">
           <a href="/accounts" class="nav-link" id="nav-link-accounts" data-page="accounts" aria-current="page">账号池</a>
+          <a href="/monitor" class="nav-link" id="nav-link-monitor" data-page="monitor">性能监控</a>
           <a href="/models" class="nav-link" id="nav-link-models" data-page="models">模型目录</a>
           <a href="/usage" class="nav-link" id="nav-link-usage" data-page="usage">用量与成本</a>
           <a href="/gateway" class="nav-link" id="nav-link-gateway" data-page="gateway">网关与设置</a>
@@ -171,6 +172,157 @@
               <button type="button" id="accounts-page-next" class="btn btn-sm" disabled>下一页</button>
               <button type="button" id="accounts-page-last" class="btn btn-sm" disabled>末页</button>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 1B: Real-Time Performance Monitor (/monitor) -->
+      <section id="panel-monitor" data-page="monitor" aria-label="性能监控" class="stack-lg" hidden>
+        <div class="section-header">
+          <div>
+            <h2>实时性能监控与归因诊断</h2>
+            <p class="muted">实时拆解「号池并发 / 本机网络 / Mistral 官方响应头」三段耗时，快速分辨是号池慢还是官方上游慢。页面每 10 秒静默刷新，聚合仅在独立协调进程执行，零代理开销。</p>
+          </div>
+          <div class="btn-row">
+            <div class="segmented" role="group" aria-label="监控时间窗口" id="monitor-window-group">
+              <button type="button" class="seg-btn" data-monitor-window="5m" aria-pressed="true">5 分钟</button>
+              <button type="button" class="seg-btn" data-monitor-window="15m" aria-pressed="false">15 分钟</button>
+              <button type="button" class="seg-btn" data-monitor-window="1h" aria-pressed="false">1 小时</button>
+            </div>
+            <button type="button" id="btn-monitor-probe" class="btn">探测出口延迟</button>
+            <button type="button" id="btn-refresh-monitor" class="btn">刷新</button>
+          </div>
+        </div>
+
+        <article id="monitor-verdict-card" class="card monitor-verdict monitor-verdict-neutral" aria-labelledby="monitor-verdict-headline">
+          <div class="monitor-verdict-head">
+            <div class="monitor-verdict-title-group">
+              <span id="monitor-verdict-badge" class="chip chip-neutral">分析中…</span>
+              <h3 id="monitor-verdict-headline" class="monitor-verdict-headline">正在读取实时性能样本…</h3>
+            </div>
+            <span id="monitor-updated-at" class="hint tabular">—</span>
+          </div>
+          <p id="monitor-verdict-summary" class="muted">等待数据加载…</p>
+          <div id="monitor-verdict-gauges" class="monitor-gauge-grid"></div>
+          <ul id="monitor-verdict-reasons" class="monitor-reason-list"></ul>
+        </article>
+
+        <div id="monitor-probe-panel" class="card stack-sm" hidden>
+          <div class="section-header compact-header">
+            <div>
+              <h3>出口 IP 直连基准探测（0 Token）</h3>
+              <p id="monitor-probe-meta" class="hint">通过轻量 GET /v1/models 实测各出口 IP 到 Mistral 官方的网络往返与 Kong 耗时。</p>
+            </div>
+          </div>
+          <div id="monitor-probe-grid" class="monitor-probe-grid"></div>
+        </div>
+
+        <div class="stat-grid" id="monitor-stats"></div>
+
+        <div class="two-col">
+          <div class="card stack-sm">
+            <div class="section-header compact-header">
+              <div>
+                <h3 id="monitor-timeline-caption">首字延迟趋势（P50 / P90 / 官方 Kong）</h3>
+                <p class="hint">鼠标悬停柱条可查看该时段请求数、首字 P50/P90、官方 Kong 耗时与对冲次数。</p>
+              </div>
+            </div>
+            <figure class="monitor-chart-figure">
+              <div id="monitor-timeline-wrap" class="monitor-chart-wrap"></div>
+              <figcaption class="monitor-chart-legend">
+                <span class="legend-item"><span class="legend-swatch swatch-p90" aria-hidden="true"></span>首字 P90</span>
+                <span class="legend-item"><span class="legend-swatch swatch-p50" aria-hidden="true"></span>首字 P50</span>
+                <span class="legend-item"><span class="legend-swatch swatch-kong" aria-hidden="true"></span>Mistral 官方 Kong P50</span>
+              </figcaption>
+            </figure>
+          </div>
+
+          <div class="card stack-sm">
+            <h3>首字区间分布 &amp; 上下文规模对比</h3>
+            <div id="monitor-buckets" class="monitor-buckets"></div>
+            <div tabindex="0" role="region" aria-labelledby="monitor-tiers-caption" class="table-wrapper">
+              <table class="data-table compact">
+                <caption id="monitor-tiers-caption" class="visually-hidden">按输入上下文 Token 规模拆解首字耗时</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">上下文规模</th>
+                    <th scope="col">样本数</th>
+                    <th scope="col">首字 P50</th>
+                    <th scope="col">首字 P90</th>
+                    <th scope="col">最慢 Max</th>
+                  </tr>
+                </thead>
+                <tbody id="monitor-tiers-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card stack-sm">
+            <h3 id="monitor-ips-caption">按出口 IP 性能对比</h3>
+            <p class="hint">若仅某一条出口 IP 延迟/错误率显著偏高，说明该条出口线路异常；若全出口一致变慢，则为官方上游或号池整体压力。</p>
+            <div tabindex="0" role="region" aria-labelledby="monitor-ips-caption" class="table-wrapper">
+              <table class="data-table compact">
+                <thead>
+                  <tr>
+                    <th scope="col">出口 IP</th>
+                    <th scope="col">活跃号 / 并发</th>
+                    <th scope="col">请求数</th>
+                    <th scope="col">首字 P50 / P90</th>
+                    <th scope="col">官方 Kong / 网络</th>
+                    <th scope="col">异常 / 对冲</th>
+                  </tr>
+                </thead>
+                <tbody id="monitor-ips-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card stack-sm">
+            <h3 id="monitor-accounts-caption">账号延迟与异常排行（Top 25）</h3>
+            <p class="hint">按报错数、P90、P50 排序；若异常集中在个别号，为单号毒丸/限流；若全池均匀偏慢，则为官方慢。</p>
+            <div tabindex="0" role="region" aria-labelledby="monitor-accounts-caption" class="table-wrapper monitor-scroll-table">
+              <table class="data-table compact">
+                <thead>
+                  <tr>
+                    <th scope="col">账号 / IP</th>
+                    <th scope="col">并发</th>
+                    <th scope="col">请求</th>
+                    <th scope="col">首字 P50 / P90</th>
+                    <th scope="col">官方 Kong</th>
+                    <th scope="col">异常 / 对冲</th>
+                  </tr>
+                </thead>
+                <tbody id="monitor-accounts-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="card stack-sm">
+          <div class="section-header compact-header">
+            <div>
+              <h3 id="monitor-slow-caption">慢请求 / 对冲 / 异常诊断明细（最近 25 条）</h3>
+              <p class="hint">记录首字 ≥ 6s、触发 6s 对冲/切号或发生错误的请求，拆解端到端首字与 Mistral 官方响应头耗时。</p>
+            </div>
+          </div>
+          <div tabindex="0" role="region" aria-labelledby="monitor-slow-caption" class="table-wrapper">
+            <table class="data-table compact">
+              <thead>
+                <tr>
+                  <th scope="col">时间</th>
+                  <th scope="col">状态</th>
+                  <th scope="col">账号 / IP</th>
+                  <th scope="col">上下文 (缓存)</th>
+                  <th scope="col">端到端首字</th>
+                  <th scope="col">官方 Kong</th>
+                  <th scope="col">网络 / 切换开销</th>
+                  <th scope="col">标记 / 说明</th>
+                </tr>
+              </thead>
+              <tbody id="monitor-slow-tbody"></tbody>
+            </table>
           </div>
         </div>
       </section>
@@ -810,6 +962,6 @@
     </form>
   </dialog>
 
-  <script type="module" src="/app.js?v=18"></script>
+  <script type="module" src="/app.js?v=19"></script>
 </body>
 </html>

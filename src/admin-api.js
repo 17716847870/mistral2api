@@ -143,7 +143,12 @@ function rangeToSinceMs(range) {
 /**
  * Dispatch all `/api/*` admin dashboard routes.
  */
-export async function handleAdminApi(req, res, url, { config, store, auth, pool, pkce, body, startedAt, adminCache }) {
+export async function handleAdminApi(
+  req,
+  res,
+  url,
+  { config, store, auth, pool, pkce, monitor, body, startedAt, adminCache },
+) {
   const pathname = url.pathname;
   const method = String(req.method ?? "GET").toUpperCase();
   const usageCacheTtlMs = Number.isFinite(Number(config?.usageCacheTtlMs)) ? Number(config.usageCacheTtlMs) : 15_000;
@@ -644,6 +649,36 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
         return;
       }
       sendJson(res, 200, { ok: true, ...store.getSessionCost(sessionId) });
+      return;
+    }
+
+    // --- Real-Time Performance Monitor (Primary-only, cached 3s, zero worker impact) ---
+    if (pathname === "/api/monitor" && method === "GET") {
+      if (!monitor) {
+        sendJson(res, 503, { error: "Performance monitor is not available." });
+        return;
+      }
+      const rawWin = url.searchParams.get("window") || "5m";
+      const windowKey = rawWin === "15m" || rawWin === "1h" ? rawWin : "5m";
+      const bypassCache = url.searchParams.get("refresh") === "1";
+      const cacheKey = `monitor:${windowKey}`;
+      let snapshot = !bypassCache && adminCache ? adminCache.get(cacheKey) : undefined;
+      if (!snapshot) {
+        snapshot = monitor.getSnapshot({ window: windowKey, pool, store, config });
+        adminCache?.set(cacheKey, snapshot, 3_000);
+      }
+      sendJson(res, 200, { ok: true, ...snapshot });
+      return;
+    }
+
+    if (pathname === "/api/monitor/probe" && method === "POST") {
+      if (!monitor) {
+        sendJson(res, 503, { error: "Performance monitor is not available." });
+        return;
+      }
+      const probe = await monitor.probeEgressIps({ store, pool, config });
+      adminCache?.invalidateAll();
+      sendJson(res, 200, { ok: true, ...probe });
       return;
     }
 
