@@ -74,8 +74,16 @@ function readJsonBody(req, maxBytes, timing = null) {
       if (settled) return;
       settled = true;
       if (timing) timing.bodyReadyAt = Date.now();
-      const raw = Buffer.concat(chunks).toString("utf8").trim();
-      if (raw.length === 0) {
+      if (total === 0) {
+        resolve({});
+        return;
+      }
+      const buf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
+      chunks.length = 0;
+      const raw = buf.toString("utf8");
+      // Avoid allocating a multi-megabyte .trim() copy on large JSON bodies;
+      // JSON.parse natively ignores leading/trailing whitespace (RFC 8259).
+      if (raw.length <= 64 && raw.trim().length === 0) {
         resolve({});
         return;
       }
@@ -354,15 +362,25 @@ export function createGatewayApp(config, options = {}) {
   if (!adminOnly && !adminProxyTarget && monitor && typeof monitor.recordWorkerHealth === "function") {
     localEld = monitorEventLoopDelay({ resolution: 20 });
     localEld.enable();
+    let localEldWindowStart = Date.now();
+    let lastStable = { p99Ms: 0, maxMs: 0 };
     const reportLocalEld = () => {
       if (!localEld) return;
-      const hasSamples = localEld.count > 0;
-      const p99Ms = hasSamples && Number.isFinite(localEld.percentile(99)) ? Math.max(0, Math.round(localEld.percentile(99) / 1e6)) : 0;
-      const maxMs = hasSamples && Number.isFinite(localEld.max) ? Math.max(0, Math.round(localEld.max / 1e6)) : 0;
-      localEld.reset();
-      monitor.recordWorkerHealth("standalone", { p99Ms, maxMs, at: Date.now() });
+      const now = Date.now();
+      const count = localEld.count;
+      const curP99 = count > 0 && Number.isFinite(localEld.percentile(99)) ? Math.max(0, Math.round(localEld.percentile(99) / 1e6)) : 0;
+      const curMax = count > 0 && Number.isFinite(localEld.max) ? Math.max(0, Math.round(localEld.max / 1e6)) : 0;
+      const enough = count >= 100;
+      const p99Ms = enough ? curP99 : lastStable.p99Ms || curP99;
+      const maxMs = enough ? curMax : Math.max(lastStable.maxMs, curMax);
+      if (now - localEldWindowStart >= 10_000) {
+        lastStable = { p99Ms: curP99, maxMs: curMax };
+        localEld.reset();
+        localEldWindowStart = now;
+      }
+      monitor.recordWorkerHealth("standalone", { p99Ms, maxMs, at: now });
     };
-    localEldTimer = setInterval(reportLocalEld, 2_000);
+    localEldTimer = setInterval(reportLocalEld, 3_000);
     if (typeof localEldTimer.unref === "function") localEldTimer.unref();
   }
 

@@ -706,15 +706,28 @@ export async function runClusterWorker(config) {
     safeIpcSend(process, { type: "hello" });
   });
 
+  // Accumulate event-loop delay over a 10s window (~500 ticks at 20ms resolution) so
+  // percentile(99) represents a true P99 rather than a single-tick 500ms MAX spike.
+  const ELD_RESET_MS = 10_000;
+  const ELD_REPORT_INTERVAL_MS = 3_000;
   const eld = monitorEventLoopDelay({ resolution: 20 });
   eld.enable();
+  let eldWindowStartedAt = Date.now();
+  let lastStableHealth = { p99Ms: 0, maxMs: 0 };
   let lastHealthSentAt = 0;
-  const sampleWorkerHealth = () => {
-    const hasSamples = eld.count > 0;
-    const p99Ms = hasSamples && Number.isFinite(eld.percentile(99)) ? Math.max(0, Math.round(eld.percentile(99) / 1e6)) : 0;
-    const maxMs = hasSamples && Number.isFinite(eld.max) ? Math.max(0, Math.round(eld.max / 1e6)) : 0;
-    eld.reset();
-    return { p99Ms, maxMs, at: Date.now() };
+  const sampleWorkerHealth = (now = Date.now()) => {
+    const count = eld.count;
+    const curP99 = count > 0 && Number.isFinite(eld.percentile(99)) ? Math.max(0, Math.round(eld.percentile(99) / 1e6)) : 0;
+    const curMax = count > 0 && Number.isFinite(eld.max) ? Math.max(0, Math.round(eld.max / 1e6)) : 0;
+    const enoughSamples = count >= 100;
+    const p99Ms = enoughSamples ? curP99 : lastStableHealth.p99Ms || curP99;
+    const maxMs = enoughSamples ? curMax : Math.max(lastStableHealth.maxMs, curMax);
+    if (now - eldWindowStartedAt >= ELD_RESET_MS) {
+      lastStableHealth = { p99Ms: curP99, maxMs: curMax };
+      eld.reset();
+      eldWindowStartedAt = now;
+    }
+    return { p99Ms, maxMs, at: now };
   };
 
   let store;
@@ -722,9 +735,9 @@ export async function runClusterWorker(config) {
     if (!store) return;
     const now = Date.now();
     const batch = store.drainMetricsBatch();
-    const shouldReportHealth = batch !== null || now - lastHealthSentAt >= 3_000;
+    const shouldReportHealth = now - lastHealthSentAt >= ELD_REPORT_INTERVAL_MS;
     if (!batch && !shouldReportHealth) return;
-    const workerHealth = shouldReportHealth ? sampleWorkerHealth() : undefined;
+    const workerHealth = shouldReportHealth ? sampleWorkerHealth(now) : undefined;
     if (workerHealth) lastHealthSentAt = now;
     safeIpcSend(process, {
       type: "metrics_batch",

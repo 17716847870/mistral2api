@@ -273,7 +273,16 @@ function extractStructuredText(content, depth = 0) {
 }
 
 function isImageBlock(part) {
-  return normalizeImagePart(part) !== null;
+  if (!part || typeof part !== "object") return false;
+  if (part.type === "image_url") {
+    if (typeof part.image_url === "string") return part.image_url.length > 0;
+    return Boolean(part.image_url && typeof part.image_url.url === "string" && part.image_url.url.length > 0);
+  }
+  if (part.type === "image") {
+    if (typeof part.url === "string" && part.url.length > 0) return true;
+    return part.source?.type === "base64" && typeof part.source.data === "string";
+  }
+  return false;
 }
 
 /**
@@ -533,11 +542,16 @@ export function stripWireFieldsInPlace(body) {
   if (Array.isArray(body?.messages)) {
     for (const msg of body.messages) {
       if (!msg || typeof msg !== "object") continue;
-      for (const field of STRIPPED_WIRE_FIELDS) delete msg[field];
+      // Check property existence before delete so V8 fast-property hidden classes stay intact.
+      for (const field of STRIPPED_WIRE_FIELDS) {
+        if (Object.hasOwn(msg, field)) delete msg[field];
+      }
       if (Array.isArray(msg.tool_calls)) {
         for (const call of msg.tool_calls) {
           if (call && typeof call === "object") {
-            for (const field of STRIPPED_WIRE_FIELDS) delete call[field];
+            for (const field of STRIPPED_WIRE_FIELDS) {
+              if (Object.hasOwn(call, field)) delete call[field];
+            }
           }
         }
       }
@@ -884,14 +898,35 @@ export class MistralSseTransformer {
       return `data: ${JSON.stringify(event)}\n\n`;
     }
 
-    const nextDelta = { ...delta };
-
-    // Normalize array-form content (thinking + text)
+    // Mutate freshly parsed event/delta in place to avoid allocating intermediate
+    // spread objects and .filter/.map arrays on every SSE thinking chunk.
     if (Array.isArray(delta.content)) {
-      const parts = extractContentParts(delta.content);
-      const thinkingText = parts.filter((p) => p.kind === "thinking").map((p) => p.text).join("");
-      const answerText = parts.filter((p) => p.kind === "text").map((p) => p.text).join("");
-      delete nextDelta.content;
+      let thinkingText = "";
+      let answerText = "";
+      for (let i = 0; i < delta.content.length; i += 1) {
+        const item = delta.content[i];
+        if (typeof item === "string") {
+          if (item.length > 0) answerText += item;
+          continue;
+        }
+        if (!item || typeof item !== "object") continue;
+        if (item.type === "thinking") {
+          const thinking = item.thinking;
+          if (Array.isArray(thinking)) {
+            for (let j = 0; j < thinking.length; j += 1) {
+              const piece = thinking[j];
+              if (piece && typeof piece === "object" && typeof piece.text === "string") {
+                thinkingText += piece.text;
+              }
+            }
+          }
+          continue;
+        }
+        if (typeof item.text === "string" && item.text.length > 0) {
+          answerText += item.text;
+        }
+      }
+      delete delta.content;
 
       if (this.mode === "think_tags") {
         let combined = "";
@@ -909,29 +944,30 @@ export class MistralSseTransformer {
           }
           combined += answerText;
         }
-        if (combined.length > 0) nextDelta.content = combined;
+        if (combined.length > 0) delta.content = combined;
       } else {
-        if (thinkingText.length > 0) nextDelta.reasoning_content = thinkingText;
-        if (answerText.length > 0) nextDelta.content = answerText;
+        if (thinkingText.length > 0) delta.reasoning_content = thinkingText;
+        if (answerText.length > 0) delta.content = answerText;
       }
     } else if (typeof delta.content === "string" && delta.content.length > 0 && this.mode === "think_tags" && this.inThinkTag) {
-      nextDelta.content = `\n</think>\n${delta.content}`;
+      delta.content = `\n</think>\n${delta.content}`;
       this.inThinkTag = false;
     }
 
     // Close unclosed <think> tag before tool calls or finish
     if (this.mode === "think_tags" && this.inThinkTag && (Array.isArray(delta.tool_calls) || choice.finish_reason)) {
-      nextDelta.content = `${typeof nextDelta.content === "string" ? nextDelta.content : ""}\n</think>\n`;
+      delta.content = `${typeof delta.content === "string" ? delta.content : ""}\n</think>\n`;
       this.inThinkTag = false;
     }
 
     // Ensure tool_calls carry stable integer indices
     if (Array.isArray(delta.tool_calls)) {
-      nextDelta.tool_calls = delta.tool_calls.map((tc) => {
-        if (!tc || typeof tc !== "object") return tc;
+      for (let i = 0; i < delta.tool_calls.length; i += 1) {
+        const tc = delta.tool_calls[i];
+        if (!tc || typeof tc !== "object") continue;
         if (Number.isInteger(tc.index)) {
           this.nextToolIndex = Math.max(this.nextToolIndex, tc.index + 1);
-          return tc;
+          continue;
         }
         const key = typeof tc.id === "string" && tc.id.length > 0 ? tc.id : "__last";
         let idx = this.toolIndexMap.get(key);
@@ -939,11 +975,10 @@ export class MistralSseTransformer {
           idx = this.nextToolIndex++;
           this.toolIndexMap.set(key, idx);
         }
-        return { ...tc, index: idx };
-      });
+        tc.index = idx;
+      }
     }
 
-    const nextChoices = [{ ...choice, delta: nextDelta }, ...event.choices.slice(1)];
-    return `data: ${JSON.stringify({ ...event, choices: nextChoices })}\n\n`;
+    return `data: ${JSON.stringify(event)}\n\n`;
   }
 }

@@ -384,16 +384,18 @@ export async function handleOpenAiChatCompletions(req, res, ctx) {
     return;
   }
 
-  // Only retain serialized payload string + byte size per bucket (drop cloned AST object)
-  // and release all large request references as soon as upstream response commits.
+  // Encode serialized payload directly into a compact UTF-8 Buffer (off V8's JS heap,
+  // O(1) byteLength, zero re-encoding across hedged/failover legs) and release all
+  // references as soon as upstream response commits.
   const payloadByBucket = new Map();
   const payloadFor = (bucket) => {
     let cached = payloadByBucket.get(bucket);
     if (!cached) {
       const { payloadJson, offloadedImages } = prepareMistralPayload(ctx.body, { modelEntry, settings, bucket });
+      const payloadBody = Buffer.from(payloadJson, "utf8");
       cached = {
-        payloadJson,
-        payloadBytes: Buffer.byteLength(payloadJson, "utf8"),
+        payloadBody,
+        payloadBytes: payloadBody.byteLength,
         offloadedImages,
       };
       payloadByBucket.set(bucket, cached);
@@ -538,7 +540,7 @@ async function handleNonStreamingChat({
     attemptsExecuted += 1;
     lastAccount = account;
 
-    const { payloadJson, payloadBytes, offloadedImages } = payloadFor(bucket);
+    const { payloadBody, payloadBytes, offloadedImages } = payloadFor(bucket);
     const bearerKey = bucket === "api" ? account.studioApiKey || account.apiKey : account.apiKey;
     const baseURL = (account.baseURL || settings.defaultBaseURL || DEFAULT_BASE_URL).replace(/\/+$/, "");
     const url = `${baseURL}/chat/completions`;
@@ -602,7 +604,7 @@ async function handleNonStreamingChat({
         upstream = await upstreamFetch(url, {
           method: "POST",
           headers,
-          body: payloadJson,
+          body: payloadBody,
           signal,
           localAddress,
         });
@@ -1035,7 +1037,7 @@ async function handleStreamingChat({
     }
   };
 
-  const runLeg = async (leg, payloadJson) => {
+  const runLeg = async (leg, payloadBody) => {
     const { account, bucket } = leg;
     const bearerKey = bucket === "api" ? account.studioApiKey || account.apiKey : account.apiKey;
     const baseURL = (account.baseURL || settings.defaultBaseURL || DEFAULT_BASE_URL).replace(/\/+$/, "");
@@ -1060,7 +1062,7 @@ async function handleStreamingChat({
         upstream = await upstreamFetch(url, {
           method: "POST",
           headers,
-          body: payloadJson,
+          body: payloadBody,
           signal,
           localAddress,
         });
@@ -1242,7 +1244,7 @@ async function handleStreamingChat({
 
   const launchLeg = (candidate, { isHedge = false, hasMoreAfter = false } = {}) => {
     const { account, bucket } = candidate;
-    const { payloadJson, payloadBytes, offloadedImages } = payloadFor(bucket);
+    const { payloadBody, payloadBytes, offloadedImages } = payloadFor(bucket);
 
     triedAccountBuckets.add(`${account.id}:${bucket}`);
     activeAccountIds.add(account.id);
@@ -1320,7 +1322,7 @@ async function handleStreamingChat({
       }, legTimeoutMs);
     }
 
-    void runLeg(leg, payloadJson);
+    void runLeg(leg, payloadBody);
   };
 
   try {

@@ -1,7 +1,7 @@
 import { upstreamFetch } from "./http-client.js";
 import { ATTRIBUTION_UA, DEFAULT_BASE_URL } from "./config.js";
 
-const DEFAULT_MAX_SAMPLES = 12_000;
+const DEFAULT_MAX_SAMPLES = 30_000;
 const MAX_WINDOW_MS = 60 * 60 * 1000; // 1 hour retention
 const PROBE_COOLDOWN_MS = 10_000;
 
@@ -740,10 +740,10 @@ export class PerformanceMonitor {
 
     const gatewaySlow =
       (prepStats.count >= 5 && (prepStats.p90 >= 300 || prepStats.p50 >= 150)) ||
-      (workerHealth.workersReporting > 0 && workerHealth.maxP99Ms >= 200);
+      (workerHealth.workersReporting > 0 && (workerHealth.avgP99Ms >= 150 || workerHealth.maxP99Ms >= 250));
     const gatewaySevere =
       (prepStats.count >= 5 && (prepStats.p90 >= 800 || prepStats.p50 >= 350)) ||
-      (workerHealth.workersReporting > 0 && workerHealth.maxP99Ms >= 400);
+      (workerHealth.workersReporting > 0 && (workerHealth.avgP99Ms >= 250 || workerHealth.maxP99Ms >= 450));
 
     const networkSlow = m.netRttStats.count >= 5 && m.netRttStats.p50 >= 1_500;
     const kongHigh = m.kongStats.count >= 5 && (m.kongStats.p50 >= 3_500 || m.kongStats.p90 >= 8_500);
@@ -780,7 +780,9 @@ export class PerformanceMonitor {
     const buildLocalHealthNote = () => {
       const parts = [];
       if (prepStats.count >= 3) parts.push(`网关本地处理 P50 = ${fmtSec(prepStats.p50)}（P90 ${fmtSec(prepStats.p90)}）`);
-      if (workerHealth.workersReporting > 0) parts.push(`Worker 事件循环 P99 = ${workerHealth.maxP99Ms}ms`);
+      if (workerHealth.workersReporting > 0) {
+        parts.push(`Worker 事件循环 P99 均值 ${workerHealth.avgP99Ms}ms（最高 ${workerHealth.maxP99Ms}ms）`);
+      }
       return parts.length > 0 ? `我们网关自身极快：${parts.join("，")}。` : "";
     };
 

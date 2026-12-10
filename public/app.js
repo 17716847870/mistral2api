@@ -1506,15 +1506,21 @@ function renderMonitor() {
   const prep = s.gatewayPrepMs || {};
   const prepP50 = prep.count > 0 ? prep.p50 : 0;
   const prepP90 = prep.count > 0 ? prep.p90 : 0;
-  const workerLag = w.workersReporting > 0 ? w.maxP99Ms || 0 : 0;
-  const gwWorst = Math.max(prepP90, workerLag);
-  const gwPct = gwWorst > 0 ? Math.min(100, (gwWorst / 300) * 100) : 0;
-  const gwTone = prepP90 >= 300 || workerLag >= 200 ? "danger" : prepP90 >= 120 || workerLag >= 80 ? "warn" : "";
+  const workerAvgLag = w.workersReporting > 0 ? w.avgP99Ms || 0 : 0;
+  const workerMaxLag = w.workersReporting > 0 ? w.maxP99Ms || 0 : 0;
+  const gwWorst = Math.max(prepP90, workerAvgLag);
+  const gwPct = gwWorst > 0 ? Math.min(100, (gwWorst / 250) * 100) : 0;
+  const gwTone =
+    prepP90 >= 300 || workerAvgLag >= 150 || workerMaxLag >= 250
+      ? "danger"
+      : prepP90 >= 120 || workerAvgLag >= 80 || workerMaxLag >= 150
+        ? "warn"
+        : "";
   const gwVal =
     prep.count > 0 || w.workersReporting > 0
       ? [
           prep.count > 0 ? `处理 ${formatLatencyMs(prepP50)}` : "",
-          w.workersReporting > 0 ? `延迟 ${workerLag}ms` : "",
+          w.workersReporting > 0 ? `延迟 ${workerAvgLag}ms` : "",
         ]
           .filter(Boolean)
           .join(" · ")
