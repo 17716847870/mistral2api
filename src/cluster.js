@@ -552,7 +552,7 @@ export async function runClusterPrimary(config, options = {}) {
         const prev = lastBudgetRefreshAt.get(msg.accountId) || 0;
         if (now - prev >= BUDGET_REFRESH_DEBOUNCE_MS) {
           lastBudgetRefreshAt.set(msg.accountId, now);
-          pool.refreshAccountBudget(msg.accountId).catch(() => {});
+          pool.refreshAccountBudget(msg.accountId, { force: true }).catch(() => {});
         }
       }
     });

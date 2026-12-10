@@ -636,10 +636,12 @@ function getFilteredAccounts() {
   const now = Date.now();
 
   return state.accounts.filter((acc) => {
-    const cooling = acc.effectiveCooldownUntil > now;
-    if (statusFilter === "vibe" && (!acc.enabled || cooling || acc.activeBucket !== "vibe")) return false;
-    if (statusFilter === "api" && (!acc.enabled || cooling || acc.activeBucket !== "api")) return false;
-    if (statusFilter === "exhausted" && (!acc.enabled || cooling || acc.activeBucket !== "exhausted")) return false;
+    const snapshotExhausted = acc.enabled && Boolean(acc.snapshotExhausted);
+    const cooling = !snapshotExhausted && acc.effectiveCooldownUntil > now;
+    const exhausted = acc.enabled && (snapshotExhausted || (!cooling && acc.activeBucket === "exhausted"));
+    if (statusFilter === "vibe" && (!acc.enabled || cooling || exhausted || acc.activeBucket !== "vibe")) return false;
+    if (statusFilter === "api" && (!acc.enabled || cooling || exhausted || acc.activeBucket !== "api")) return false;
+    if (statusFilter === "exhausted" && !exhausted) return false;
     if (statusFilter === "cooling" && !cooling) return false;
     if (statusFilter === "disabled" && acc.enabled) return false;
 
@@ -713,9 +715,10 @@ function renderAccounts() {
   const now = Date.now();
 
   for (const acc of pageItems) {
-    const cooling = acc.effectiveCooldownUntil > now;
-    const bucketCooling = (acc.vibeCooldownUntil || 0) > now || (acc.apiCooldownUntil || 0) > now;
-    const exhausted = acc.enabled && !cooling && acc.activeBucket === "exhausted";
+    const snapshotExhausted = acc.enabled && Boolean(acc.snapshotExhausted);
+    const cooling = !snapshotExhausted && acc.effectiveCooldownUntil > now;
+    const bucketCooling = !snapshotExhausted && ((acc.vibeCooldownUntil || 0) > now || (acc.apiCooldownUntil || 0) > now);
+    const exhausted = acc.enabled && (snapshotExhausted || (!cooling && acc.activeBucket === "exhausted"));
     const statusChip = !acc.enabled
       ? el("span", { className: "chip chip-neutral" }, "已停用")
       : cooling

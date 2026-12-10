@@ -541,6 +541,11 @@ export class AccountPool {
     return Number.isFinite(resetMs) && resetMs <= now && lastReadAt < resetMs;
   }
 
+  #isAccountSnapshotExhausted(acc) {
+    const bucketOrder = this.#bucketOrderFor(this.store.getSettings());
+    return bucketOrder.length > 0 && bucketOrder.every((bucket) => this.#isBucketSnapshotExhausted(acc, bucket));
+  }
+
   #isAccountQuotaExhausted(acc, now = Date.now()) {
     const bucketOrder = this.#bucketOrderFor(this.store.getSettings());
     return (
@@ -553,7 +558,7 @@ export class AccountPool {
   }
 
   #isExhaustedBudgetProbeDue(acc, now = Date.now()) {
-    if (!this.#isAccountQuotaExhausted(acc, now)) return false;
+    if (!this.#isAccountSnapshotExhausted(acc)) return false;
     const lastReadAt = Number(acc.budgetUpdatedAt) || 0;
     if (lastReadAt <= 0 || now - lastReadAt >= EXHAUSTED_BUDGET_PROBE_INTERVAL_MS) return true;
     return (
@@ -896,11 +901,12 @@ export class AccountPool {
       const account = this.store.getAccount(accountId);
       this.#setBucketCooldown(accountId, bucket, until);
       this.clusterBridge?.onBucketCooldown?.(accountId, bucket, until);
-      // Best-effort live budget refresh so the dashboard bars reflect the exhaustion right away
+      // Force-refresh live budget immediately after 402 so snapshots catch up to 100%
+      // instead of being skipped due to the newly set bucket cooldown.
       if (this.clusterBridge?.onRefreshBudget) {
         this.clusterBridge.onRefreshBudget(accountId);
       } else {
-        this.refreshAccountBudget(accountId).catch(() => {});
+        this.refreshAccountBudget(accountId, { force: true }).catch(() => {});
       }
 
       const otherBucket = bucketOrder.find((b) => b !== bucket);
@@ -984,7 +990,7 @@ export class AccountPool {
   async #refreshAccountBudget(accountId, { force = false } = {}) {
     const account = this.store.getAccount(accountId, { includeSecrets: true });
     if (!account) throw new Error("Account not found.");
-    if (!force && this.#isAccountQuotaExhausted(account) && !this.#isExhaustedBudgetProbeDue(account)) {
+    if (!force && this.#isAccountSnapshotExhausted(account) && !this.#isExhaustedBudgetProbeDue(account)) {
       return account;
     }
     const key = account.studioApiKey || account.apiKey;
@@ -1035,11 +1041,20 @@ export class AccountPool {
       budgetError: budget?.error,
     });
 
-    // Clear stale bucket cooldowns if a live read shows remaining budget (e.g. after monthly reset)
+    // Clear stale bucket cooldowns if a live read shows remaining budget (e.g. after monthly reset).
+    // Conversely, once snapshots confirm full exhaustion across all configured buckets, clear any
+    // temporary 402 QUOTA_EXCEEDED cooldown so the account transitions cleanly to "quotaExhausted".
     const entry = this.bucketCooldowns.get(account.id);
     if (entry) {
       if (updated.vibe && !this.#isBucketSnapshotExhausted(updated, "vibe")) entry.vibeUntil = 0;
       if (updated.apiMeter && !this.#isBucketSnapshotExhausted(updated, "api")) entry.apiUntil = 0;
+    }
+    if (
+      this.#isAccountSnapshotExhausted(updated) &&
+      (updated.cooldownUntil > 0 || updated.cooldownReason || updated.lastError) &&
+      /402|QUOTA/i.test(String(updated.cooldownReason || ""))
+    ) {
+      return this.store.clearAccountCooldown(updated.id) ?? updated;
     }
     return updated;
   }
@@ -1075,7 +1090,7 @@ export class AccountPool {
     const exhaustedProbes = [];
 
     for (const account of accounts) {
-      if (this.#isAccountQuotaExhausted(account, now)) {
+      if (this.#isAccountSnapshotExhausted(account)) {
         if (includeExhausted || this.#isExhaustedBudgetProbeDue(account, now)) exhaustedProbes.push(account);
         else skippedIds.add(account.id);
       } else if (includeRegular) {
@@ -1221,14 +1236,21 @@ export class AccountPool {
       acc.rateLimits = limits ?? null;
       acc.inFlight = this.getAccountInFlight(acc.id);
 
-      const vibeAvailable = acc.vibeCooldownUntil === 0 && !this.#isBucketSnapshotExhausted(acc, "vibe");
-      const apiAvailable = acc.apiCooldownUntil === 0 && !this.#isBucketSnapshotExhausted(acc, "api");
+      const vibeSnapshotExhausted = this.#isBucketSnapshotExhausted(acc, "vibe");
+      const apiSnapshotExhausted = this.#isBucketSnapshotExhausted(acc, "api");
+      const snapshotExhausted =
+        bucketOrder.length > 0 &&
+        bucketOrder.every((b) => (b === "vibe" ? vibeSnapshotExhausted : apiSnapshotExhausted));
+      const vibeAvailable = acc.vibeCooldownUntil === 0 && !vibeSnapshotExhausted;
+      const apiAvailable = acc.apiCooldownUntil === 0 && !apiSnapshotExhausted;
       acc.activeBucket =
         bucketOrder.find((b) => (b === "vibe" ? vibeAvailable : apiAvailable)) ?? "exhausted";
+      acc.snapshotExhausted = snapshotExhausted;
 
       if (!acc.enabled) continue;
       enabled += 1;
-      if (blockedUntil > now) coolingDown += 1;
+      if (snapshotExhausted) quotaExhausted += 1;
+      else if (blockedUntil > now) coolingDown += 1;
       else if (acc.activeBucket === "exhausted") quotaExhausted += 1;
       else healthy += 1;
 

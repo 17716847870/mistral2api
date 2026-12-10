@@ -881,4 +881,69 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
     assert.equal(realRlOutcome.failover, true);
     assert.ok(realRlOutcome.cooldownUntil > Date.now());
   });
+
+  it("force-refreshes budget after 402 exhaustion and reports dual-100% accounts as quotaExhausted instead of coolingDown", async () => {
+    const http = await import("node:http");
+    let budgetReads = 0;
+    const srv = http.createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      if (req.url === "/v1/billing/subscription") {
+        res.end(JSON.stringify({ plan_name: "INDIVIDUAL", payg_enabled: false, vibe_payg_enabled: false }));
+        return;
+      }
+      if (req.url === "/v1/billing/budget") {
+        budgetReads += 1;
+        res.end(
+          JSON.stringify({
+            vibe_budget: { usage_percentage: 100, initial_budget: 300, currency: "USD", reset_at: "2027-01-01T00:00:00Z" },
+            api_budget: { usage_percentage: 100, initial_budget: 30, currency: "USD", reset_at: "2027-01-01T00:00:00Z" },
+          }),
+        );
+        return;
+      }
+      res.end("{}");
+    });
+    await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const baseURL = `http://127.0.0.1:${srv.address().port}/v1`;
+
+    try {
+      const { store, pool } = setupPool();
+      const acc = store.createAccount({ name: "AlmostDone", apiKey: "k-almost", baseURL });
+      store.updateAccountBudget(acc.id, {
+        at: Date.now(),
+        vibe: { percent: 100, used: 300, total: 300, currency: "USD", resetAt: "2027-01-01T00:00:00Z" },
+        apiMeter: { percent: 99.2, used: 29.75, total: 30, currency: "USD", resetAt: "2027-01-01T00:00:00Z" },
+      });
+
+      // Live 402 on api bucket must trigger a forced budget read instead of skipping due to bucketCooldown
+      const out = pool.recordAccountFailure(acc.id, {
+        status: 402,
+        bodyText: '{"object":"error","message":"API budget exhausted.","code":"2303"}',
+        bucket: "api",
+      });
+      assert.equal(out.sameAccountBucketFailover, false);
+
+      // Wait for the background force-refresh triggered by 402 to finish
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.equal(budgetReads, 1);
+
+      const refreshed = store.getAccount(acc.id);
+      assert.equal(refreshed.apiMeter.percent, 100);
+      assert.equal(refreshed.cooldownUntil, 0);
+      assert.equal(refreshed.cooldownReason, "");
+
+      // Even if a leftover 402 cooldown_until exists alongside dual-100% snapshots, summary reports quotaExhausted
+      store.setAccountCooldown(acc.id, {
+        until: Date.now() + 60_000,
+        reason: "402 QUOTA_EXCEEDED",
+        lastError: "stale 402",
+      });
+      const summary = pool.getPoolSummary();
+      assert.equal(summary.counts.quotaExhausted, 1);
+      assert.equal(summary.counts.coolingDown, 0);
+      assert.equal(summary.accounts[0].snapshotExhausted, true);
+    } finally {
+      srv.close();
+    }
+  });
 });
