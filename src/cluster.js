@@ -1,5 +1,6 @@
 import cluster from "node:cluster";
 import { randomBytes } from "node:crypto";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import { AdminResponseCache } from "./admin-api.js";
 import { createGatewayApp } from "./app.js";
 import { AuthManager } from "./auth.js";
@@ -428,6 +429,9 @@ export async function runClusterPrimary(config, options = {}) {
         if (Array.isArray(msg.perfSamples) && msg.perfSamples.length > 0) {
           monitor.recordBatch(msg.perfSamples);
         }
+        if (msg.workerHealth && typeof msg.workerHealth === "object") {
+          monitor.recordWorkerHealth(worker.id, msg.workerHealth);
+        }
         if (Array.isArray(msg.touchedAccounts)) {
           for (const [accId, ts] of msg.touchedAccounts) {
             store.touchAccountUsed(accId, ts);
@@ -591,6 +595,7 @@ export async function runClusterPrimary(config, options = {}) {
     const meta = workersMeta.get(worker.id);
     const index = meta?.index ?? 0;
     workersMeta.delete(worker.id);
+    monitor.removeWorkerHealth(worker.id);
     inFlightDirty = true;
     if (!shuttingDown) {
       console.error(`Worker #${index} (pid ${worker.process.pid}) exited (${signal || code}), respawning...`);
@@ -701,13 +706,31 @@ export async function runClusterWorker(config) {
     safeIpcSend(process, { type: "hello" });
   });
 
+  const eld = monitorEventLoopDelay({ resolution: 20 });
+  eld.enable();
+  let lastHealthSentAt = 0;
+  const sampleWorkerHealth = () => {
+    const hasSamples = eld.count > 0;
+    const p99Ms = hasSamples && Number.isFinite(eld.percentile(99)) ? Math.max(0, Math.round(eld.percentile(99) / 1e6)) : 0;
+    const maxMs = hasSamples && Number.isFinite(eld.max) ? Math.max(0, Math.round(eld.max / 1e6)) : 0;
+    eld.reset();
+    return { p99Ms, maxMs, at: Date.now() };
+  };
+
   let store;
   const flushMetrics = () => {
     if (!store) return;
+    const now = Date.now();
     const batch = store.drainMetricsBatch();
-    if (batch) {
-      safeIpcSend(process, { type: "metrics_batch", ...batch });
-    }
+    const shouldReportHealth = batch !== null || now - lastHealthSentAt >= 3_000;
+    if (!batch && !shouldReportHealth) return;
+    const workerHealth = shouldReportHealth ? sampleWorkerHealth() : undefined;
+    if (workerHealth) lastHealthSentAt = now;
+    safeIpcSend(process, {
+      type: "metrics_batch",
+      ...(batch || {}),
+      ...(workerHealth ? { workerHealth } : {}),
+    });
   };
 
   store = new WorkerMirrorStore(config, initialSnapshot, {
@@ -791,6 +814,7 @@ export async function runClusterWorker(config) {
     shuttingDown = true;
     clearInterval(metricsTimer);
     clearInterval(inFlightTimer);
+    eld.disable();
     try {
       const stopPromise = app.stop();
       await Promise.race([

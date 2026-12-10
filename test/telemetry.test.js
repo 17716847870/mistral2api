@@ -114,7 +114,77 @@ describe("PerformanceMonitor telemetry & root-cause diagnosis", () => {
     assert.ok(snap.diagnosis.reasons.some((r) => r.includes("占总请求 4.0%")));
   });
 
-  it("attributes saturated pool concurrency to pool bottleneck", () => {
+  it("does not false-alarm on high concurrency when latency and reliability are healthy", () => {
+    const monitor = new PerformanceMonitor();
+    const now = Date.now();
+    monitor.recordWorkerHealth(1, { p99Ms: 14, maxMs: 28, at: now });
+    for (let i = 0; i < 20; i += 1) {
+      monitor.record({
+        at: now - i * 1000,
+        status: 200,
+        stream: true,
+        ttftMs: 1_900,
+        winnerTtftMs: 1_900,
+        headersMs: 1_750,
+        gatewayPrepMs: 6,
+        upstreamKongMs: 1_560,
+      });
+    }
+    const snap = monitor.getSnapshot({ window: "5m", ...makeMockPool({ healthy: 10, inFlight: 95, softCap: 10 }) });
+    assert.equal(snap.diagnosis.code, "healthy");
+    assert.equal(snap.diagnosis.owner, "healthy");
+    assert.ok(snap.diagnosis.reasons.some((r) => r.includes("并发偏高")));
+  });
+
+  it("attributes high local gateway prep or worker event loop lag to gateway_slow", () => {
+    const monitor = new PerformanceMonitor();
+    const now = Date.now();
+    monitor.recordWorkerHealth(1, { p99Ms: 450, maxMs: 920, at: now });
+    for (let i = 0; i < 15; i += 1) {
+      monitor.record({
+        at: now - i * 1000,
+        status: 200,
+        stream: true,
+        ttftMs: 4_200,
+        winnerTtftMs: 4_200,
+        headersMs: 3_900,
+        gatewayPrepMs: 620,
+        upstreamKongMs: 1_100,
+      });
+    }
+    const snap = monitor.getSnapshot({ window: "5m", ...makeMockPool({ healthy: 30, inFlight: 20, softCap: 10 }) });
+    assert.equal(snap.diagnosis.code, "gateway_slow");
+    assert.equal(snap.diagnosis.owner, "gateway");
+    assert.equal(snap.workerHealth.maxP99Ms, 450);
+    assert.equal(snap.summary.gatewayPrepMs.p50, 620);
+  });
+
+  it("attributes account-level 429 rate limits and pool-blocked hedges to pool_bottleneck without counting pure hedges as failover overhead", () => {
+    const monitor = new PerformanceMonitor();
+    const now = Date.now();
+    for (let i = 0; i < 20; i += 1) {
+      monitor.record({
+        at: now - i * 1000,
+        status: i < 2 ? 429 : 200,
+        stream: true,
+        ttftMs: i >= 2 && i < 5 ? 6_900 : 1_800,
+        winnerTtftMs: 1_500,
+        headersMs: 1_400,
+        gatewayPrepMs: 5,
+        upstreamKongMs: 1_200,
+        hedged: i >= 2 && i < 5,
+        failovers: 0,
+        failureKind: i < 2 ? "rate_limit" : "",
+      });
+    }
+    const snap = monitor.getSnapshot({ window: "5m", ...makeMockPool({ healthy: 20, inFlight: 15, softCap: 10 }) });
+    assert.equal(snap.diagnosis.code, "pool_bottleneck");
+    assert.equal(snap.diagnosis.owner, "pool");
+    // Pure 6s hedge rescues (failovers === 0) must not inflate failoverOverheadMs
+    assert.equal(snap.summary.failoverOverheadMs.p90, 0);
+  });
+
+  it("attributes saturated pool concurrency + degraded latency to pool bottleneck", () => {
     const monitor = new PerformanceMonitor();
     const now = Date.now();
     for (let i = 0; i < 15; i += 1) {
@@ -125,6 +195,7 @@ describe("PerformanceMonitor telemetry & root-cause diagnosis", () => {
         ttftMs: 5_000,
         winnerTtftMs: 4_800,
         headersMs: 4_500,
+        gatewayPrepMs: 8,
         upstreamKongMs: 4_400,
       });
     }

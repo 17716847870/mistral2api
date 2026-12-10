@@ -1488,6 +1488,7 @@ function renderMonitor() {
   const d = data.diagnosis || {};
   const s = data.summary || {};
   const p = data.poolHealth || {};
+  const w = data.workerHealth || {};
   const sev = d.severity || "neutral";
 
   // 1. Verdict banner
@@ -1502,8 +1503,32 @@ function renderMonitor() {
 
   const gauges = $("monitor-verdict-gauges");
   clearNode(gauges);
+  const prep = s.gatewayPrepMs || {};
+  const prepP50 = prep.count > 0 ? prep.p50 : 0;
+  const prepP90 = prep.count > 0 ? prep.p90 : 0;
+  const workerLag = w.workersReporting > 0 ? w.maxP99Ms || 0 : 0;
+  const gwWorst = Math.max(prepP90, workerLag);
+  const gwPct = gwWorst > 0 ? Math.min(100, (gwWorst / 300) * 100) : 0;
+  const gwTone = prepP90 >= 300 || workerLag >= 200 ? "danger" : prepP90 >= 120 || workerLag >= 80 ? "warn" : "";
+  const gwVal =
+    prep.count > 0 || w.workersReporting > 0
+      ? [
+          prep.count > 0 ? `处理 ${formatLatencyMs(prepP50)}` : "",
+          w.workersReporting > 0 ? `延迟 ${workerLag}ms` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : "等待实时样本";
+
   const utilPct = p.softCapacity > 0 ? Math.min(100, (p.inFlight / p.softCapacity) * 100) : 0;
-  const utilTone = utilPct >= 80 ? "danger" : utilPct >= 55 ? "warn" : "";
+  const rlCount = Number(s.rateLimitErrors) || 0;
+  const poolTone =
+    d.code === "pool_bottleneck" || d.code === "pool_empty" || rlCount > 0 ? "danger" : utilPct >= 80 ? "warn" : "";
+  const poolVal =
+    p.softCapacity > 0
+      ? `并发 ${p.inFlight}/${p.softCapacity} · 429: ${rlCount}`
+      : `并发 ${p.inFlight} · 429: ${rlCount}`;
+
   const netP50 = s.netRttMs?.count > 0 ? s.netRttMs.p50 : 0;
   const netPct = netP50 > 0 ? Math.min(100, (netP50 / 2_000) * 100) : 0;
   const netTone = netP50 >= 1_500 ? "danger" : netP50 >= 600 ? "warn" : "";
@@ -1514,18 +1539,14 @@ function renderMonitor() {
   const kongTone = (s.upstreamKongMs?.p50 || 0) >= 4_000 ? "danger" : (s.upstreamKongMs?.p50 || 0) >= 2_500 ? "warn" : "accent";
 
   gauges.append(
+    buildMonitorGauge("我们网关程序", gwVal, gwPct, gwTone),
     buildMonitorGauge(
-      "我们号池负载",
-      p.softCapacity > 0 ? `${p.inFlight} / ${p.softCapacity} (${utilPct.toFixed(0)}%)` : `并发 ${p.inFlight}`,
-      utilPct,
-      utilTone,
-    ),
-    buildMonitorGauge(
-      "我们网络往返",
+      "我们出口网络",
       s.netRttMs?.count > 0 ? formatLatencyMs(netP50) : "等待实时样本",
       netPct,
       netTone,
     ),
+    buildMonitorGauge("我们号池状态", poolVal, utilPct, poolTone),
     buildMonitorGauge(
       "Mistral 官方耗时",
       s.upstreamKongMs?.count > 0
@@ -1586,7 +1607,7 @@ function renderMonitor() {
       el(
         "span",
         { className: "hint" },
-        `官方推理 ${envoy.count > 0 ? formatLatencyMs(envoy.p50) : "—"} · 切号等待 P90 ${formatLatencyMs(overhead.p90)}`,
+        `官方推理 ${envoy.count > 0 ? formatLatencyMs(envoy.p50) : "—"} · 本地处理 ${prep.count > 0 ? formatLatencyMs(prep.p50) : "—"} · 切号等待 P90 ${formatLatencyMs(overhead.p90)}`,
       ),
     ),
     el(
@@ -1597,7 +1618,7 @@ function renderMonitor() {
       el(
         "span",
         { className: "hint" },
-        `${p.healthy || 0} 号可用 · ${p.coolingDown || 0} 号冷却 · 6s 对冲救回 ${s.hedgedCount || 0} 次 (${hedgeTotalPct}%)`,
+        `${p.healthy || 0} 号可用 · ${p.coolingDown || 0} 冷却 · 账号429 ${rlCount} · 6s 对冲救回 ${s.hedgedCount || 0} 次 (${hedgeTotalPct}%)`,
       ),
     ),
     el(

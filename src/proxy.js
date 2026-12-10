@@ -254,10 +254,27 @@ function classifyFailureKind(status, code = "", reason = "") {
 }
 
 export async function handleOpenAiChatCompletions(req, res, ctx) {
-  const { config = null, store, pool, auth, authResult: preAuth = null, monitor = null, hedgeDelayMs } = ctx;
+  const {
+    config = null,
+    store,
+    pool,
+    auth,
+    authResult: preAuth = null,
+    monitor = null,
+    bodyReadyAt = 0,
+    hedgeDelayMs,
+  } = ctx;
   const startedAt = Date.now();
+  const prepOriginAt = Number(bodyReadyAt) > 0 ? Number(bodyReadyAt) : startedAt;
+  let gatewayPrepMs = -1;
+  const markFirstUpstreamDispatch = (now = Date.now()) => {
+    if (gatewayPrepMs < 0) {
+      gatewayPrepMs = Math.max(0, now - prepOriginAt);
+    }
+  };
+  const resolvedGatewayPrepMs = () => (gatewayPrepMs >= 0 ? gatewayPrepMs : Math.max(0, Date.now() - prepOriginAt));
   const emitPerf = (sample) => {
-    monitor?.record?.(sample);
+    monitor?.record?.({ gatewayPrepMs: resolvedGatewayPrepMs(), ...sample });
   };
   const authResult = preAuth ?? auth.authenticateProxy(req);
   if (!authResult.ok) {
@@ -437,6 +454,7 @@ export async function handleOpenAiChatCompletions(req, res, ctx) {
         pool,
         authResult,
         emitPerf,
+        markFirstUpstreamDispatch,
         modelId,
         storedModels,
         settings,
@@ -460,6 +478,7 @@ export async function handleOpenAiChatCompletions(req, res, ctx) {
       pool,
       authResult,
       emitPerf,
+      markFirstUpstreamDispatch,
       modelId,
       storedModels,
       settings,
@@ -490,6 +509,7 @@ async function handleNonStreamingChat({
   pool,
   authResult,
   emitPerf,
+  markFirstUpstreamDispatch,
   modelId,
   storedModels,
   settings,
@@ -570,6 +590,7 @@ async function handleNonStreamingChat({
     const localAddress = resolveAccountOutboundIp(account, config);
     lastOutboundIp = localAddress;
     const attemptStartedAt = Date.now();
+    markFirstUpstreamDispatch(attemptStartedAt);
 
     pool.acquireAccount(account.id);
     try {
@@ -839,6 +860,7 @@ async function handleStreamingChat({
   pool,
   authResult,
   emitPerf,
+  markFirstUpstreamDispatch,
   modelId,
   storedModels,
   settings,
@@ -872,6 +894,7 @@ async function handleStreamingChat({
   let winner = null;
   let fatalClientError = null;
   let clientDisconnected = false;
+  let hedgeBlockedByPool = false;
   let settled = false;
 
   const activeLegs = new Set();
@@ -934,6 +957,7 @@ async function handleStreamingChat({
 
       // Pool is saturated: disable hedging and fall back to tightened sequential fast-failover
       // so stuck legs still switch cleanly without amplifying total cluster concurrency.
+      hedgeBlockedByPool = true;
       const hasFallback = findFreshCandidates().length > 0;
       if (hasFallback && baseTimeoutMs > 0) {
         for (const activeLeg of activeLegs) {
@@ -1028,6 +1052,7 @@ async function handleStreamingChat({
     const localAddress = resolveAccountOutboundIp(account, config);
     leg.outboundIp = localAddress;
     lastOutboundIp = localAddress;
+    markFirstUpstreamDispatch(Date.now());
 
     try {
       let upstream;
@@ -1418,6 +1443,7 @@ async function handleStreamingChat({
         upstreamEnvoyMs: winningLeg.upstreamEnvoyMs,
         failovers,
         hedged: winningLeg.isHedge,
+        hedgeBlockedByPool,
         attempts: attemptsLaunched,
         latencyMs: finalLatencyMs,
         inputTokens: priced.inputTokens,
@@ -1461,6 +1487,7 @@ async function handleStreamingChat({
       accountName: lastAccount?.name ?? "",
       outboundIp: lastOutboundIp,
       failovers,
+      hedgeBlockedByPool,
       attempts: attemptsLaunched,
       latencyMs: abortLatencyMs,
       failureKind: "client_abort",
@@ -1525,6 +1552,7 @@ async function handleStreamingChat({
     accountName: lastAccount?.name ?? "",
     outboundIp: lastOutboundIp,
     failovers,
+    hedgeBlockedByPool,
     attempts: attemptsLaunched,
     latencyMs: failedLatencyMs,
     failureKind: classifyFailureKind(lastFailure.status, lastFailure.code),

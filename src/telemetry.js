@@ -74,6 +74,7 @@ export function normalizePerfSample(raw = {}) {
   const headersMs = Math.max(0, Math.round(Number(raw.headersMs) || 0));
   const upstreamKongMs = parseNonNegNumber(raw.upstreamKongMs);
   const upstreamEnvoyMs = parseNonNegNumber(raw.upstreamEnvoyMs);
+  const gatewayPrepMs = parseNonNegNumber(raw.gatewayPrepMs);
   return {
     at: Number(raw.at) || Date.now(),
     status: Number(raw.status) || 0,
@@ -85,10 +86,12 @@ export function normalizePerfSample(raw = {}) {
     ttftMs,
     winnerTtftMs,
     headersMs,
+    gatewayPrepMs,
     upstreamKongMs,
     upstreamEnvoyMs,
     failovers: Math.max(0, Math.round(Number(raw.failovers) || 0)),
     hedged: Boolean(raw.hedged),
+    hedgeBlockedByPool: Boolean(raw.hedgeBlockedByPool),
     attempts: Math.max(1, Math.round(Number(raw.attempts) || 1)),
     latencyMs: Math.max(0, Math.round(Number(raw.latencyMs) || 0)),
     inputTokens: Math.max(0, Math.round(Number(raw.inputTokens) || 0)),
@@ -122,8 +125,46 @@ export class PerformanceMonitor {
     this.ring = new Array(this.maxSamples);
     this.ringWriteIdx = 0;
     this.ringCount = 0;
+    this.workerHealthMap = new Map();
     this.lastProbe = null;
     this.probeInFlight = null;
+  }
+
+  recordWorkerHealth(workerId, health = {}) {
+    if (workerId === undefined || workerId === null || !health || typeof health !== "object") return;
+    const key = String(workerId);
+    const p99Ms = Math.max(0, Math.round(Number(health.p99Ms) || 0));
+    const maxMs = Math.max(p99Ms, Math.round(Number(health.maxMs) || 0));
+    const at = Number(health.at) || Date.now();
+    this.workerHealthMap.set(key, { p99Ms, maxMs, at });
+  }
+
+  removeWorkerHealth(workerId) {
+    if (workerId === undefined || workerId === null) return;
+    this.workerHealthMap.delete(String(workerId));
+  }
+
+  getWorkerHealth(now = Date.now()) {
+    let workersReporting = 0;
+    let sumP99 = 0;
+    let maxP99Ms = 0;
+    let peakMaxMs = 0;
+    for (const [key, item] of this.workerHealthMap) {
+      if (now - item.at > 15_000) {
+        this.workerHealthMap.delete(key);
+        continue;
+      }
+      workersReporting += 1;
+      sumP99 += item.p99Ms;
+      if (item.p99Ms > maxP99Ms) maxP99Ms = item.p99Ms;
+      if (item.maxMs > peakMaxMs) peakMaxMs = item.maxMs;
+    }
+    return {
+      workersReporting,
+      avgP99Ms: workersReporting > 0 ? Math.round(sumP99 / workersReporting) : 0,
+      maxP99Ms,
+      peakMaxMs,
+    };
   }
 
   record(rawSample) {
@@ -256,8 +297,15 @@ export class PerformanceMonitor {
     const kongValues = [];
     const envoyValues = [];
     const netRttValues = [];
+    const prepValues = [];
     const postHeadersStreamWaitValues = [];
     const failoverOverheadValues = [];
+
+    for (const s of inWindow) {
+      if (s.gatewayPrepMs >= 0) {
+        prepValues.push(s.gatewayPrepMs);
+      }
+    }
 
     for (const s of ok200) {
       if (s.upstreamKongMs >= 0) {
@@ -270,7 +318,10 @@ export class PerformanceMonitor {
         envoyValues.push(s.upstreamEnvoyMs);
       }
       if (s.stream && s.ttftMs > 0 && s.winnerTtftMs > 0) {
-        failoverOverheadValues.push(Math.max(0, s.ttftMs - s.winnerTtftMs));
+        // Only count real non-hedge failover retries as pool failover overhead;
+        // pure 6s hedge rescues (failovers === 0) reflect upstream stalls.
+        const nonHedgeOverhead = s.failovers > 0 && !s.hedged ? Math.max(0, s.ttftMs - s.winnerTtftMs) : 0;
+        failoverOverheadValues.push(nonHedgeOverhead);
         if (s.headersMs > 0) {
           postHeadersStreamWaitValues.push(Math.max(0, s.winnerTtftMs - s.headersMs));
         }
@@ -280,10 +331,13 @@ export class PerformanceMonitor {
     const kongStats = summarizeSeries(kongValues);
     const envoyStats = summarizeSeries(envoyValues);
     const netRttStats = summarizeSeries(netRttValues);
+    const prepStats = summarizeSeries(prepValues);
     const postHeadersStats = summarizeSeries(postHeadersStreamWaitValues);
     const failoverOverheadStats = summarizeSeries(failoverOverheadValues);
+    const workerHealth = this.getWorkerHealth(now);
 
     const hedgedCount = okStreams.filter((s) => s.hedged).length;
+    const hedgeBlockedCount = okStreams.filter((s) => s.hedgeBlockedByPool).length;
     const failoverReqs = inWindow.filter((s) => s.failovers > 0).length;
     const totalFailovers = inWindow.reduce((sum, s) => sum + s.failovers, 0);
     const timeoutErrors = realErrors.filter((s) => s.failureKind === "timeout").length;
@@ -525,6 +579,7 @@ export class PerformanceMonitor {
     const errorRate = nonAbortTotal > 0 ? realErrors.length / nonAbortTotal : 0;
     const hedgeRate = okStreams.length > 0 ? hedgedCount / okStreams.length : 0;
     const hedgeTotalRate = totalRequests > 0 ? hedgedCount / totalRequests : 0;
+    const hedgeBlockedRate = okStreams.length > 0 ? hedgeBlockedCount / okStreams.length : 0;
     const failoverRate = totalRequests > 0 ? failoverReqs / totalRequests : 0;
     const rpm = Number((totalRequests / (windowMs / 60_000)).toFixed(1));
     const avgPromptTokens = okStreams.length > 0 ? Math.round(sumPromptTokens / okStreams.length) : 0;
@@ -537,6 +592,8 @@ export class PerformanceMonitor {
       ttftStats,
       kongStats,
       netRttStats,
+      prepStats,
+      workerHealth,
       failoverOverheadStats,
       contextTiers,
       healthyCount,
@@ -552,6 +609,8 @@ export class PerformanceMonitor {
       hedgeRate,
       hedgeTotalRate,
       hedgedCount,
+      hedgeBlockedCount,
+      hedgeBlockedRate,
       failoverRate,
       totalFailovers,
       timeoutErrors,
@@ -582,11 +641,14 @@ export class PerformanceMonitor {
         upstreamKongMs: kongStats,
         upstreamEnvoyMs: envoyStats,
         netRttMs: netRttStats,
+        gatewayPrepMs: prepStats,
         postHeadersWaitMs: postHeadersStats,
         failoverOverheadMs: failoverOverheadStats,
         hedgedCount,
         hedgeRate,
         hedgeTotalRate,
+        hedgeBlockedCount,
+        hedgeBlockedRate,
         failoverReqs,
         totalFailovers,
         failoverRate,
@@ -615,6 +677,7 @@ export class PerformanceMonitor {
         routingStrategy: settings.routingStrategy || "least_busy",
         firstTokenTimeoutSec: Number(settings.firstTokenTimeoutSec ?? 30),
       },
+      workerHealth,
       buckets,
       contextTiers,
       timeline,
@@ -671,10 +734,16 @@ export class PerformanceMonitor {
       }
     }
 
-    const poolSaturated =
-      (m.softCapacity > 0 && m.poolUtilization >= 0.8) ||
-      m.coolingRatio >= 0.25 ||
-      (m.totalRequests >= 10 && m.rateLimitErrors / m.totalRequests >= 0.05);
+    // --- Evidence-based root-cause signals (never false-alarm on high concurrency alone) ---
+    const prepStats = m.prepStats || { count: 0, p50: 0, p90: 0 };
+    const workerHealth = m.workerHealth || { workersReporting: 0, avgP99Ms: 0, maxP99Ms: 0, peakMaxMs: 0 };
+
+    const gatewaySlow =
+      (prepStats.count >= 5 && (prepStats.p90 >= 300 || prepStats.p50 >= 150)) ||
+      (workerHealth.workersReporting > 0 && workerHealth.maxP99Ms >= 200);
+    const gatewaySevere =
+      (prepStats.count >= 5 && (prepStats.p90 >= 800 || prepStats.p50 >= 350)) ||
+      (workerHealth.workersReporting > 0 && workerHealth.maxP99Ms >= 400);
 
     const networkSlow = m.netRttStats.count >= 5 && m.netRttStats.p50 >= 1_500;
     const kongHigh = m.kongStats.count >= 5 && (m.kongStats.p50 >= 3_500 || m.kongStats.p90 >= 8_500);
@@ -683,41 +752,101 @@ export class PerformanceMonitor {
     const shortPromptSlow = m.contextTiers.small.count >= 5 && m.contextTiers.small.p50 >= 4_000;
     const shortPromptFast = m.contextTiers.small.count >= 5 && m.contextTiers.small.p50 < 3_500;
     const largePromptHeavy = m.contextTiers.large.count >= 3 && m.contextTiers.large.p50 >= 10_000;
+
+    // Gate 1: Is latency or reliability actually degraded?
+    const latencyDegraded = m.ttftStats.p50 >= 3_500 || m.ttftStats.p90 >= 9_000 || shortPromptSlow;
+    const accountRateLimitRate = m.totalRequests >= 10 ? m.rateLimitErrors / m.totalRequests : 0;
+    const realAccountRateLimitHigh = accountRateLimitRate >= 0.03;
+    const failoverPain = m.totalRequests >= 10 && m.failoverRate >= 0.08 && m.failoverOverheadStats.p90 >= 2_500;
+    const hedgeBlockedPain = m.hedgeBlockedCount >= 2 && m.hedgeBlockedRate >= 0.05;
+
+    // High concurrency or cooling ratio only counts as a pool bottleneck when it actually causes
+    // slow responses, errors, rate limits, failover overhead, or blocks 6s hedge rescues.
+    const highPressureWithImpact =
+      ((m.softCapacity > 0 && m.poolUtilization >= 0.85) || m.coolingRatio >= 0.35) &&
+      (latencyDegraded || m.errorRate >= 0.02 || m.rateLimitErrors > 0 || m.failoverRate >= 0.05) &&
+      m.hedgeRate < 0.12;
+
+    const poolBottleneck =
+      realAccountRateLimitHigh || failoverPain || hedgeBlockedPain || highPressureWithImpact;
+
     const upstreamSlowSignals =
       kongHigh ||
       m.hedgeRate >= 0.1 ||
       m.capacity429Errors >= 3 ||
       m.upstream5xxErrors >= 3 ||
-      (m.ttftStats.p90 >= 10_000 && !poolSaturated && !networkSlow);
+      (m.ttftStats.p90 >= 10_000 && !poolBottleneck && !networkSlow && !gatewaySlow);
 
-    // 1. Pool bottleneck takes priority when pool is genuinely saturated or heavily rate-limited
-    if (poolSaturated) {
-      if (m.softCapacity > 0 && m.poolUtilization >= 0.8) {
+    const buildLocalHealthNote = () => {
+      const parts = [];
+      if (prepStats.count >= 3) parts.push(`网关本地处理 P50 = ${fmtSec(prepStats.p50)}（P90 ${fmtSec(prepStats.p90)}）`);
+      if (workerHealth.workersReporting > 0) parts.push(`Worker 事件循环 P99 = ${workerHealth.maxP99Ms}ms`);
+      return parts.length > 0 ? `我们网关自身极快：${parts.join("，")}。` : "";
+    };
+
+    // 1. Local gateway process / CPU / event-loop bottleneck
+    if (gatewaySevere || (gatewaySlow && (latencyDegraded || m.errorRate >= 0.02))) {
+      if (prepStats.count >= 5 && (prepStats.p90 >= 300 || prepStats.p50 >= 150)) {
         reasons.push(
-          `号池并发利用率已达 ${(m.poolUtilization * 100).toFixed(0)}%（当前并发 ${m.totalInFlight} / 软上限总容量 ${m.softCapacity}，${m.overCapAccounts} 个号达到单号上限）。`,
+          `网关本地准备耗时偏高（P50 = ${fmtSec(prepStats.p50)}，P90 = ${fmtSec(prepStats.p90)}），大请求解析/序列化或 GC 正在拖慢首字。`,
         );
       }
-      if (m.coolingRatio >= 0.25) {
-        reasons.push(`当前 ${m.coolingCount} 个号处于冷却（占活跃池 ${(m.coolingRatio * 100).toFixed(0)}%），可用承载力明显下降。`);
+      if (workerHealth.workersReporting > 0 && workerHealth.maxP99Ms >= 200) {
+        reasons.push(
+          `Worker 进程事件循环阻塞（最大 P99 = ${workerHealth.maxP99Ms}ms，峰值 ${workerHealth.peakMaxMs}ms），本机 CPU 或单进程大包压力过大。`,
+        );
       }
-      if (m.rateLimitErrors > 0) {
-        reasons.push(`窗口内触发 ${m.rateLimitErrors} 次 429 账号级限流，单号并发压力过高。`);
+      reasons.push(`当前整体首字 P50 = ${fmtSec(m.ttftStats.p50)}，官方 Kong 耗时 P50 = ${fmtSec(m.kongStats.p50)}。`);
+      return {
+        code: "gateway_slow",
+        severity: "danger",
+        owner: "gateway",
+        ownerLabel: "我们网关进程卡",
+        headline: "现在偏卡，主要是【我们网关自身 CPU / 大包解析卡顿】",
+        summary: "请求还没发出给官方就已经在我们本机 Node 进程里排队了，建议检查宿主机 CPU、内存 GC 或 Worker 数。",
+        reasons,
+      };
+    }
+
+    // 2. Real pool bottleneck (genuine 429s, failover stalls, hedge blocked, or high load + actual degradation)
+    if (poolBottleneck) {
+      if (realAccountRateLimitHigh) {
+        reasons.push(
+          `账号级 429 限流率达 ${(accountRateLimitRate * 100).toFixed(1)}%（共 ${m.rateLimitErrors} 次），单号请求密度已触发官方限速。`,
+        );
       }
-      if (m.failoverRate >= 0.05) {
-        reasons.push(`故障切号率达 ${(m.failoverRate * 100).toFixed(1)}%（共 ${m.totalFailovers} 次切换），增加了首字等待。`);
+      if (failoverPain) {
+        reasons.push(
+          `故障切号率达 ${(m.failoverRate * 100).toFixed(1)}%（切号白等 P90 = ${fmtSec(m.failoverOverheadStats.p90)}），请求频繁踩雷重连。`,
+        );
+      }
+      if (hedgeBlockedPain) {
+        reasons.push(
+          `窗口内有 ${m.hedgeBlockedCount} 条慢请求因号池没有空闲余量而被迫关闭 6s 对冲救回，无法及时换号。`,
+        );
+      }
+      if (highPressureWithImpact) {
+        if (m.softCapacity > 0 && m.poolUtilization >= 0.85) {
+          reasons.push(
+            `当前已变慢（首字 P50 = ${fmtSec(m.ttftStats.p50)}，P90 = ${fmtSec(m.ttftStats.p90)}），且号池并发利用率高达 ${(m.poolUtilization * 100).toFixed(0)}%（${m.totalInFlight} / ${m.softCapacity}，${m.overCapAccounts} 个号达单号上限）。`,
+          );
+        }
+        if (m.coolingRatio >= 0.35) {
+          reasons.push(`当前 ${m.coolingCount} 个号处于冷却（占活跃池 ${(m.coolingRatio * 100).toFixed(0)}%），实际可用承载力明显不足。`);
+        }
       }
       return {
         code: "pool_bottleneck",
         severity: "danger",
         owner: "pool",
         ownerLabel: "我们号池卡",
-        headline: "现在偏卡，主要是【我们号池并发满 / 限流多】",
-        summary: `活跃号池并发偏满或冷却比例较高，建议补充健康账号或适当分流。`,
+        headline: "现在偏卡，主要是【我们号池触发限流 / 切号拥堵】",
+        summary: "已经出现真实的单号限流、切号白等或容量见顶拖慢首字，建议补充健康账号或适当分流。",
         reasons,
       };
     }
 
-    // 2. Single degraded egress IP
+    // 3. Single degraded egress IP
     if (badIp) {
       reasons.push(
         `出口 IP ${badIp.slowest.outboundIp} 首字 P50 达 ${fmtSec(badIp.slowest.ttftP50)}（错误率 ${(badIp.slowest.errorRate * 100).toFixed(1)}%），明显慢于同池 ${badIp.fastest.outboundIp}（${fmtSec(badIp.fastest.ttftP50)}）。`,
@@ -737,28 +866,31 @@ export class PerformanceMonitor {
       };
     }
 
-    // 3. Network link slow (high net RTT, low Kong latency)
+    // 4. Network link slow (high net RTT, low Kong latency)
     if (networkSlow && !kongDominates) {
       reasons.push(`本机到 Mistral 的网络往返 P50 达 ${fmtSec(m.netRttStats.p50)}，而官方处理仅 ${fmtSec(m.kongStats.p50)}。`);
-      reasons.push(`号池本身健康（${m.healthyCount} 个可用号，并发 ${m.totalInFlight}），卡在服务器海外出口链路。`);
+      const localNote = buildLocalHealthNote();
+      if (localNote) reasons.push(localNote);
+      reasons.push(`号池本身健康（${m.healthyCount} 个可用号，0 拥堵），主要卡在服务器出海线路。`);
       return {
         code: "network_slow",
         severity: "warn",
         owner: "network",
         ownerLabel: "我们出口网络卡",
         headline: "现在偏卡，主要是【我们服务器到官方的网络慢】",
-        summary: "号池和 Mistral 官方响应都正常，但服务器海外线路延迟偏高。",
+        summary: "网关、号池和 Mistral 官方处理都正常，但服务器海外线路延迟偏高。",
         reasons,
       };
     }
 
-    // 4. Large context workload only (short prompts fast, >200k slow)
+    // 5. Large context workload only (short prompts fast, >200k slow)
     if (shortPromptFast && largePromptHeavy && m.kongStats.p50 < 3_500 && m.hedgeRate < 0.12 && m.ttftStats.p50 < 4_000) {
       reasons.push(`常规上下文（<50K Token）首字 P50 仅 ${fmtSec(m.contextTiers.small.p50)}，非常流畅。`);
       reasons.push(
         `超长上下文（>200K Token，共 ${m.contextTiers.large.count} 条）首字 P50 为 ${fmtSec(m.contextTiers.large.p50)}，属于正常大上下文计算时间。`,
       );
-      reasons.push(`我们号池很充裕（${m.healthyCount} 号可用，并发 ${m.totalInFlight}${m.softCapacity > 0 ? ` / ${m.softCapacity}` : ""}）。`);
+      const localNote = buildLocalHealthNote();
+      if (localNote) reasons.push(localNote);
       if (m.hedgedCount > 0) {
         reasons.push(
           `6s 智能对冲自动救回 ${m.hedgedCount} 条偶发慢请求（占总请求 ${(m.hedgeTotalRate * 100).toFixed(1)}%），没让首字变深红。`,
@@ -770,15 +902,17 @@ export class PerformanceMonitor {
         owner: "workload",
         ownerLabel: "常规不卡 · 仅超长上下文慢",
         headline: "整体不卡，慢请求只是因为输入超过了 20 万 Token",
-        summary: "我们号池和官方都正常，长尾耗时来自超大上下文的正常计算。",
+        summary: "我们网关、号池和官方都正常，长尾耗时来自超大上下文的正常计算。",
         reasons,
       };
     }
 
-    // 5. Mistral upstream slow / flaky
-    if ((upstreamSlowSignals && (m.ttftStats.p50 >= 3_500 || m.ttftStats.p90 >= 9_000 || m.hedgeRate >= 0.1)) || shortPromptSlow) {
+    // 6. Mistral upstream slow / flaky
+    if ((upstreamSlowSignals && (latencyDegraded || m.hedgeRate >= 0.1 || m.capacity429Errors >= 3 || m.upstream5xxErrors >= 3)) || shortPromptSlow) {
+      const localNote = buildLocalHealthNote();
+      if (localNote) reasons.push(localNote);
       reasons.push(
-        `我们号池不卡：${m.healthyCount} 个健康号、仅 ${m.coolingCount} 个冷却，并发 ${m.totalInFlight}${m.softCapacity > 0 ? ` / ${m.softCapacity}（利用率 ${(m.poolUtilization * 100).toFixed(0)}%）` : ""}。`,
+        `我们号池无拥堵：账号级 429 为 ${m.rateLimitErrors} 次、非对冲切号损耗 P90 = ${fmtSec(m.failoverOverheadStats.p90)}（${m.healthyCount} 号可用，当前并发 ${m.totalInFlight}${m.softCapacity > 0 ? ` / ${m.softCapacity}` : ""}）。`,
       );
       if (m.kongStats.count >= 3) {
         reasons.push(
@@ -801,22 +935,30 @@ export class PerformanceMonitor {
         severity: "warn",
         owner: "upstream",
         ownerLabel: "Mistral 官方卡",
-        headline: "现在偏卡，是【Mistral 官方慢 / 偶发抽风】，不是我们号池卡",
-        summary: "我们号池并发充裕、本机网络极快，慢耗时基本全出在 Mistral 官方那边。",
+        headline: "现在偏卡，是【Mistral 官方慢 / 偶发抽风】，不是我们卡",
+        summary: "我们网关处理、账号池和本机网络均无瓶颈，慢耗时主要出在 Mistral 官方那边。",
         reasons,
       };
     }
 
-    // 6. All healthy!
+    // 7. All healthy! (Even if concurrency is high — fast means NOT slow!)
     reasons.push(
       `当前不卡：整体首字 P50 = ${fmtSec(m.ttftStats.p50)}，P90 = ${fmtSec(m.ttftStats.p90)}，成功率 ${((1 - m.errorRate) * 100).toFixed(1)}%。`,
     );
+    const localNote = buildLocalHealthNote();
+    if (localNote) reasons.push(localNote);
     if (m.kongStats.count >= 3) {
       reasons.push(`Mistral 官方耗时 P50 = ${fmtSec(m.kongStats.p50)}，我们本机网络往返仅 ${fmtSec(m.netRttStats.p50)}。`);
     }
-    reasons.push(
-      `我们号池充裕：${m.healthyCount} 个健康号（${m.coolingCount} 冷却），当前并发 ${m.totalInFlight}${m.softCapacity > 0 ? ` / ${m.softCapacity}` : ""}，单号分布 ${m.minAccountInFlight}~${m.maxAccountInFlight}。`,
-    );
+    if (m.softCapacity > 0 && m.poolUtilization >= 0.8) {
+      reasons.push(
+        `当前并发偏高（${m.totalInFlight} / ${m.softCapacity}，利用率 ${(m.poolUtilization * 100).toFixed(0)}%），但首字依然流畅、账号 429 为 ${m.rateLimitErrors} 次，留意后续余量即可。`,
+      );
+    } else {
+      reasons.push(
+        `我们号池健康：${m.healthyCount} 个健康号（${m.coolingCount} 冷却），账号 429 为 ${m.rateLimitErrors} 次，并发 ${m.totalInFlight}${m.softCapacity > 0 ? ` / ${m.softCapacity}` : ""}。`,
+      );
+    }
     if (m.hedgedCount > 0) {
       reasons.push(
         `6s 智能对冲自动救回 ${m.hedgedCount} 条官方偶发慢请求（占总请求 ${(m.hedgeTotalRate * 100).toFixed(1)}%），没让首字变深红。`,
@@ -828,8 +970,8 @@ export class PerformanceMonitor {
       severity: "success",
       owner: "healthy",
       ownerLabel: "不卡 · 整体流畅",
-      headline: "当前不卡，我们号池和 Mistral 官方都很流畅",
-      summary: `首字 P50 ${fmtSec(m.ttftStats.p50)}、P90 ${fmtSec(m.ttftStats.p90)}，号池负载很轻，官方响应正常。`,
+      headline: "当前不卡，我们网关、号池和 Mistral 官方都很流畅",
+      summary: `首字 P50 ${fmtSec(m.ttftStats.p50)}、P90 ${fmtSec(m.ttftStats.p90)}，各环节无阻塞。`,
       reasons: reasons.filter(Boolean),
     };
   }

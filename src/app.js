@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { AdminResponseCache, handleAdminApi, sendJson } from "./admin-api.js";
 import { AuthManager } from "./auth.js";
@@ -49,7 +50,7 @@ const CSP_HEADER = [
   "form-action 'self'",
 ].join("; ");
 
-function readJsonBody(req, maxBytes) {
+function readJsonBody(req, maxBytes, timing = null) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -72,6 +73,7 @@ function readJsonBody(req, maxBytes) {
     req.on("end", () => {
       if (settled) return;
       settled = true;
+      if (timing) timing.bodyReadyAt = Date.now();
       const raw = Buffer.concat(chunks).toString("utf8").trim();
       if (raw.length === 0) {
         resolve({});
@@ -258,8 +260,19 @@ export function createGatewayApp(config, options = {}) {
             });
             return;
           }
-          let body = await readJsonBody(req, config.maxBodyBytes);
-          const proxyCtx = { config, store, pool, auth, authResult, monitor, body, hedgeDelayMs };
+          const reqTiming = { bodyReadyAt: 0 };
+          let body = await readJsonBody(req, config.maxBodyBytes, reqTiming);
+          const proxyCtx = {
+            config,
+            store,
+            pool,
+            auth,
+            authResult,
+            monitor,
+            body,
+            bodyReadyAt: reqTiming.bodyReadyAt || Date.now(),
+            hedgeDelayMs,
+          };
           body = null;
           await handleOpenAiChatCompletions(req, res, proxyCtx);
           return;
@@ -334,6 +347,25 @@ export function createGatewayApp(config, options = {}) {
   server.keepAliveTimeout = 65_000;
   server.maxRequestsPerSocket = 200;
 
+  // Lightweight native C++ event-loop delay sampler for standalone (single-process) mode.
+  // In cluster mode, each worker reports its own event-loop delay inside metrics_batch IPC.
+  let localEld = null;
+  let localEldTimer = null;
+  if (!adminOnly && !adminProxyTarget && monitor && typeof monitor.recordWorkerHealth === "function") {
+    localEld = monitorEventLoopDelay({ resolution: 20 });
+    localEld.enable();
+    const reportLocalEld = () => {
+      if (!localEld) return;
+      const hasSamples = localEld.count > 0;
+      const p99Ms = hasSamples && Number.isFinite(localEld.percentile(99)) ? Math.max(0, Math.round(localEld.percentile(99) / 1e6)) : 0;
+      const maxMs = hasSamples && Number.isFinite(localEld.max) ? Math.max(0, Math.round(localEld.max / 1e6)) : 0;
+      localEld.reset();
+      monitor.recordWorkerHealth("standalone", { p99Ms, maxMs, at: Date.now() });
+    };
+    localEldTimer = setInterval(reportLocalEld, 2_000);
+    if (typeof localEldTimer.unref === "function") localEldTimer.unref();
+  }
+
   return {
     server,
     store,
@@ -358,6 +390,14 @@ export function createGatewayApp(config, options = {}) {
       return typeof addr === "object" && addr ? addr : { address: listenHost, port: listenPort };
     },
     async stop() {
+      if (localEldTimer !== null) {
+        clearInterval(localEldTimer);
+        localEldTimer = null;
+      }
+      if (localEld) {
+        localEld.disable();
+        localEld = null;
+      }
       if (!adminOnly && !adminProxyTarget) {
         pool.stopBackgroundRefresh();
       }
