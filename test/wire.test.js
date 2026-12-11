@@ -293,6 +293,42 @@ describe("Mistral wire translation & cache safety", () => {
       { modelEntry, settings: DEFAULT_GATEWAY_SETTINGS, bucket: "api" },
     );
     assert.equal("metadata" in apiBucketBody, false);
+
+    // Clamps OpenAI-range parameters and normalizes Responses-API tool_choice / response_format to prevent Mistral 422s
+    const { body: clamped } = prepareMistralPayload(
+      {
+        model: "deepseek-v4-1-flash-1017",
+        messages: [{ role: "user", content: "hi" }],
+        temperature: 2.0,
+        top_p: 1.4,
+        presence_penalty: 3.5,
+        frequency_penalty: -4,
+        response_format: { type: "json_schema", name: "out", schema: { type: "object" }, strict: true },
+        tools: [{ type: "function", function: { name: "exec", parameters: { type: "object", properties: {} } } }],
+        tool_choice: { type: "allowed_tools", mode: "required", tools: [{ type: "function", name: "exec" }] },
+      },
+      { modelEntry, settings: DEFAULT_GATEWAY_SETTINGS },
+    );
+    assert.equal(clamped.temperature, 1.5);
+    assert.equal(clamped.top_p, 1);
+    assert.equal(clamped.presence_penalty, 2);
+    assert.equal(clamped.frequency_penalty, -2);
+    assert.equal(clamped.tool_choice, "required");
+    assert.deepEqual(clamped.response_format, {
+      type: "json_schema",
+      json_schema: { name: "out", schema: { type: "object" }, strict: true },
+    });
+
+    const { body: flatToolChoice } = prepareMistralPayload(
+      {
+        model: "deepseek-v4-1-flash-1017",
+        messages: [{ role: "user", content: "hi" }],
+        tools: [{ type: "function", function: { name: "exec", parameters: { type: "object", properties: {} } } }],
+        tool_choice: { type: "function", name: "exec" },
+      },
+      { modelEntry, settings: DEFAULT_GATEWAY_SETTINGS },
+    );
+    assert.deepEqual(flatToolChoice.tool_choice, { type: "function", function: { name: "exec" } });
   });
 
   it("transforms Mistral thinking blocks in both non-streaming and streaming SSE modes", () => {

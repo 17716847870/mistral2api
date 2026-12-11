@@ -26,8 +26,8 @@ export const MODEL_CATALOGUE = [
     maxTokens: 128000,
     vision: true,
     cost: { input: 0.3, cacheRead: 0.007, output: 1.2 },
-    levels: ["off", "low", "high", "max"],
-    wire: { off: "none", low: "low", high: "high", max: "max" },
+    levels: ["off", "low", "high", "xhigh", "max"],
+    wire: { off: "none", low: "low", high: "high", xhigh: "xhigh", max: "max" },
   },
   {
     id: "mistral-large-4",
@@ -446,7 +446,22 @@ export function mapReasoningEffort(entry, requested, defaultStrategy = "high") {
     if (entry.levels.includes(level)) {
       return level === "off" ? "none" : level;
     }
-    // Caller explicitly requested a level outside the known ladder: clamp to default if non-empty.
+    // Caller explicitly requested a level outside this model's supported ladder (e.g.
+    // "minimal" or "xhigh"): clamp along THINKING_ORDER to the nearest supported level
+    // so Mistral never rejects the enum with 400/422.
+    const reqIdx = THINKING_ORDER.indexOf(level);
+    if (reqIdx !== -1) {
+      const supported = THINKING_ORDER.filter((l) => entry.levels.includes(l));
+      if (supported.length > 0) {
+        // Prefer stepping upward (e.g. minimal -> low, medium -> high), else step down (e.g. max -> high)
+        const clamped =
+          supported.find((l) => THINKING_ORDER.indexOf(l) >= reqIdx) ?? supported[supported.length - 1];
+        if (entry?.wire && typeof entry.wire[clamped] === "string") {
+          return entry.wire[clamped];
+        }
+        return clamped === "off" ? "none" : clamped;
+      }
+    }
     if (raw !== "") {
       return raw === "off" ? "none" : raw;
     }

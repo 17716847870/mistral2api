@@ -29,17 +29,79 @@ function formatFetchError(err) {
   return extra ? `${base} (${extra})` : base;
 }
 
-function parseUpstreamErrorMessage(status, errText) {
+function formatStructuredErrorValue(value) {
+  if (typeof value === "string") return value.trim();
+  if (Array.isArray(value)) {
+    const parts = value
+      .slice(0, 8)
+      .map((item) => {
+        if (typeof item === "string") return item.trim();
+        if (!item || typeof item !== "object") return String(item);
+        const loc = Array.isArray(item.loc)
+          ? item.loc.map((seg) => String(seg)).join(".")
+          : typeof item.loc === "string"
+            ? item.loc
+            : "";
+        const msg =
+          typeof item.msg === "string"
+            ? item.msg
+            : typeof item.message === "string"
+              ? item.message
+              : "";
+        if (loc && msg) return `${loc}: ${msg}`;
+        if (msg) return msg;
+        if (loc) return loc;
+        try {
+          return JSON.stringify(item);
+        } catch {
+          return "";
+        }
+      })
+      .filter(Boolean);
+    return parts.join("; ");
+  }
+  if (value && typeof value === "object") {
+    if (Array.isArray(value.detail)) {
+      const formatted = formatStructuredErrorValue(value.detail);
+      if (formatted) return formatted;
+    }
+    if (typeof value.message === "string" && value.message.trim().length > 0) {
+      return value.message.trim();
+    }
+    if (typeof value.detail === "string" && value.detail.trim().length > 0) {
+      return value.detail.trim();
+    }
+    if (typeof value.error === "string" && value.error.trim().length > 0) {
+      return value.error.trim();
+    }
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
+
+export function parseUpstreamErrorMessage(status, errText) {
   const text = String(errText || "");
   let parsedMsg = text.slice(0, 1200);
   try {
     const j = JSON.parse(text);
-    parsedMsg = j?.error?.message || j?.message || j?.detail || parsedMsg;
+    const candidates = [j?.error?.message, j?.error?.detail, j?.message, j?.detail, j?.error];
+    for (const candidate of candidates) {
+      const formatted = formatStructuredErrorValue(candidate);
+      if (formatted.length > 0) {
+        parsedMsg = formatted;
+        break;
+      }
+    }
   } catch {
     const titleMatch = /<title>([^<]{1,200})<\/title>/i.exec(text);
     if (titleMatch) parsedMsg = titleMatch[1].trim();
   }
-  return String(parsedMsg || `Mistral answered HTTP ${status}`);
+  const clean = typeof parsedMsg === "string" ? parsedMsg.trim() : formatStructuredErrorValue(parsedMsg);
+  return (clean || `Mistral answered HTTP ${status}`).slice(0, 1200);
 }
 
 function classifyErrorType(status) {

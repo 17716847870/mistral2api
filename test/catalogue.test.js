@@ -33,14 +33,17 @@ describe("catalogue & pricing", () => {
     assert.equal(mapReasoningEffort(ds, undefined, "high"), "high");
     assert.equal(mapReasoningEffort(ds, undefined, "passthrough"), undefined);
     assert.equal(mapReasoningEffort(ds, "off", "high"), "none");
+    assert.equal(mapReasoningEffort(ds, "minimal", "high"), "low");
     assert.equal(mapReasoningEffort(ds, "medium", "high"), "high");
+    assert.equal(mapReasoningEffort(ds, "xhigh", "high"), "xhigh");
     assert.equal(mapReasoningEffort(ds, "max", "high"), "max");
 
-    // Model without "off" defaults to its lowest level ("low"), and honors explicit "medium"
+    // Model without "off" defaults to its lowest level ("low"), honors explicit "medium", clamps "xhigh" -> "high"
     const large4 = resolveModelEntry("mistral-large-4");
     assert.equal(defaultReasoningEffort(large4), "low");
     assert.equal(mapReasoningEffort(large4, undefined, "high"), "low");
     assert.equal(mapReasoningEffort(large4, "medium", "high"), "medium");
+    assert.equal(mapReasoningEffort(large4, "xhigh", "high"), "high");
 
     // Non-thinking model sends no effort by default
     const codestral = resolveModelEntry("codestral-2508");

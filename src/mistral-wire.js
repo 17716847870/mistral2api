@@ -595,6 +595,60 @@ function normalizeTools(tools) {
   return out;
 }
 
+const VALID_MISTRAL_TOOL_CHOICES = new Set(["auto", "none", "any", "required"]);
+
+function normalizeToolChoice(rawChoice, tools) {
+  if (rawChoice === undefined || rawChoice === null) return "auto";
+  if (typeof rawChoice === "string") {
+    const lower = rawChoice.trim().toLowerCase();
+    return VALID_MISTRAL_TOOL_CHOICES.has(lower) ? lower : "auto";
+  }
+  if (typeof rawChoice === "object") {
+    const rawType = typeof rawChoice.type === "string" ? rawChoice.type.trim().toLowerCase() : "";
+    if (VALID_MISTRAL_TOOL_CHOICES.has(rawType)) {
+      return rawType;
+    }
+    if (rawType === "allowed_tools") {
+      const mode = typeof rawChoice.mode === "string" ? rawChoice.mode.trim().toLowerCase() : "";
+      return mode === "required" ? "required" : "auto";
+    }
+    const fnName =
+      typeof rawChoice.function?.name === "string" && rawChoice.function.name.trim().length > 0
+        ? rawChoice.function.name.trim()
+        : typeof rawChoice.name === "string" && rawChoice.name.trim().length > 0
+          ? rawChoice.name.trim()
+          : "";
+    if (fnName.length > 0 && tools.some((t) => t?.function?.name === fnName)) {
+      return { type: "function", function: { name: fnName } };
+    }
+  }
+  return "auto";
+}
+
+function normalizeResponseFormat(rawFormat) {
+  if (!rawFormat || typeof rawFormat !== "object") return undefined;
+  const type = typeof rawFormat.type === "string" ? rawFormat.type.trim() : "";
+  if (type === "text" || type === "json_object") {
+    return { type };
+  }
+  if (type === "json_schema") {
+    if (rawFormat.json_schema && typeof rawFormat.json_schema === "object") {
+      return rawFormat;
+    }
+    if (rawFormat.schema && typeof rawFormat.schema === "object") {
+      return {
+        type: "json_schema",
+        json_schema: {
+          name: typeof rawFormat.name === "string" && rawFormat.name.trim().length > 0 ? rawFormat.name.trim() : "response",
+          schema: rawFormat.schema,
+          ...(typeof rawFormat.strict === "boolean" ? { strict: rawFormat.strict } : {}),
+        },
+      };
+    }
+  }
+  return rawFormat;
+}
+
 /**
  * Prepare a full Mistral `/v1/chat/completions` JSON request body from an OpenAI client body.
  * `bucket` controls billing attribution: `"vibe"` attaches `metadata.call_source`
@@ -622,24 +676,25 @@ export function prepareMistralPayload(openaiBody, { modelEntry, settings, bucket
   };
 
   if (typeof openaiBody.temperature === "number" && Number.isFinite(openaiBody.temperature)) {
-    body.temperature = openaiBody.temperature;
+    body.temperature = Math.min(1.5, Math.max(0, openaiBody.temperature));
   }
   if (typeof openaiBody.top_p === "number" && Number.isFinite(openaiBody.top_p)) {
-    body.top_p = openaiBody.top_p;
+    body.top_p = Math.min(1, Math.max(0, openaiBody.top_p));
   }
   if (typeof openaiBody.presence_penalty === "number" && Number.isFinite(openaiBody.presence_penalty)) {
-    body.presence_penalty = openaiBody.presence_penalty;
+    body.presence_penalty = Math.min(2, Math.max(-2, openaiBody.presence_penalty));
   }
   if (typeof openaiBody.frequency_penalty === "number" && Number.isFinite(openaiBody.frequency_penalty)) {
-    body.frequency_penalty = openaiBody.frequency_penalty;
+    body.frequency_penalty = Math.min(2, Math.max(-2, openaiBody.frequency_penalty));
   }
   if (Number.isSafeInteger(openaiBody.seed)) {
     body.random_seed = openaiBody.seed;
   } else if (Number.isSafeInteger(openaiBody.random_seed)) {
     body.random_seed = openaiBody.random_seed;
   }
-  if (openaiBody.response_format && typeof openaiBody.response_format === "object") {
-    body.response_format = openaiBody.response_format;
+  const responseFormat = normalizeResponseFormat(openaiBody.response_format);
+  if (responseFormat) {
+    body.response_format = responseFormat;
   }
 
   const requestedMaxTokens = openaiBody.max_tokens ?? openaiBody.max_completion_tokens;
@@ -651,7 +706,7 @@ export function prepareMistralPayload(openaiBody, { modelEntry, settings, bucket
   const tools = normalizeTools(openaiBody.tools);
   if (tools.length > 0) {
     body.tools = tools;
-    body.tool_choice = openaiBody.tool_choice ?? "auto";
+    body.tool_choice = normalizeToolChoice(openaiBody.tool_choice, tools);
     body.parallel_tool_calls = openaiBody.parallel_tool_calls !== false;
   }
 

@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { DEFAULT_GATEWAY_SETTINGS, loadConfig, normalizeGatewaySettings, parseOutboundIps, parseWorkers } from "../src/config.js";
-import { isStatelessShortProbe, resolveAttemptTimeoutMs, resolveStreamHedgePolicy } from "../src/proxy.js";
+import {
+  isStatelessShortProbe,
+  parseUpstreamErrorMessage,
+  resolveAttemptTimeoutMs,
+  resolveStreamHedgePolicy,
+} from "../src/proxy.js";
 
 describe("cluster worker count parsing", () => {
   it("resolves auto, single, and explicit worker counts safely", () => {
@@ -76,6 +81,39 @@ describe("gateway timeout settings", () => {
     assert.deepEqual(resolveStreamHedgePolicy(1_000_001), { delayMs: 15_000, maxLegs: 2 });
     assert.deepEqual(resolveStreamHedgePolicy(5_000_000), { delayMs: 15_000, maxLegs: 2 });
     assert.deepEqual(resolveStreamHedgePolicy(50_000, { baseDelayMs: 0 }), { delayMs: 0, maxLegs: 1 });
+  });
+
+  it("formats Mistral structured 422 Pydantic validation details instead of [object Object]", () => {
+    const raw422 = JSON.stringify({
+      object: "error",
+      message: {
+        detail: [
+          {
+            type: "less_than_equal",
+            loc: ["body", "temperature"],
+            msg: "Input should be less than or equal to 1.5",
+            input: 2.0,
+          },
+          {
+            type: "enum",
+            loc: ["body", "tool_choice"],
+            msg: "Input should be 'auto', 'none', 'any' or 'required'",
+          },
+        ],
+      },
+      type: "invalid_request_error",
+    });
+    const parsed = parseUpstreamErrorMessage(422, raw422);
+    assert.equal(parsed.includes("[object Object]"), false);
+    assert.match(parsed, /body\.temperature: Input should be less than or equal to 1\.5/);
+    assert.match(parsed, /body\.tool_choice: Input should be 'auto'/);
+
+    const genericObj = parseUpstreamErrorMessage(422, JSON.stringify({ message: { code: "bad_schema", field: "tools" } }));
+    assert.equal(genericObj.includes("[object Object]"), false);
+    assert.match(genericObj, /bad_schema/);
+
+    const plainStr = parseUpstreamErrorMessage(400, JSON.stringify({ error: { message: "Invalid model" } }));
+    assert.equal(plainStr, "Invalid model");
   });
 
   it("identifies stateless short single-turn probes without skipping real sessions", () => {
