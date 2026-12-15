@@ -179,7 +179,12 @@ export class WorkerMirrorStore {
     const found = this.proxyKeysByHash.get(hash);
     if (!found || !found.enabled) return null;
     this.touchProxyKeyUsed(found.id);
-    return { id: found.id, name: found.name };
+    return {
+      id: found.id,
+      name: found.name,
+      armorEnabled: found.armorEnabled === true,
+      armorProfile: found.armorProfile || "full",
+    };
   }
 
   touchAccountUsed(id, at = Date.now()) {

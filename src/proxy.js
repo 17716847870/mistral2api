@@ -13,6 +13,7 @@ import {
   transformNonStreamingResponse,
 } from "./mistral-wire.js";
 import { extractUpstreamLatencyHeaders } from "./telemetry.js";
+import { ARMOR_VERSION, injectArmorIntoBody } from "./armor.js";
 
 export const DEFAULT_STREAM_HEDGE_DELAY_MS = 6_000;
 const MAX_STREAM_HEDGE_LEGS = 3;
@@ -271,7 +272,15 @@ function sendOpenAiError(res, status, message, { type = "api_error", code = null
   );
 }
 
-function buildCommonResponseHeaders({ account, bucket, failovers, hedged = false, sessionId, offloadedImages }) {
+function buildCommonResponseHeaders({
+  account,
+  bucket,
+  failovers,
+  hedged = false,
+  sessionId,
+  offloadedImages,
+  armorProfile = null,
+}) {
   const asciiHeader = (value) => encodeURIComponent(String(value ?? "")).slice(0, 200);
   return {
     "x-mistral-vibe-account": asciiHeader(account.name),
@@ -281,6 +290,9 @@ function buildCommonResponseHeaders({ account, bucket, failovers, hedged = false
     ...(hedged ? { "x-mistral-vibe-hedged": "1" } : {}),
     ...(sessionId ? { "x-mistral-vibe-session": asciiHeader(sessionId) } : {}),
     ...(offloadedImages > 0 ? { "x-mistral-vibe-offloaded-images": String(offloadedImages) } : {}),
+    ...(armorProfile
+      ? { "x-shanjun-armor": `${ARMOR_VERSION}:${armorProfile}` }
+      : { "x-shanjun-armor": "off" }),
   };
 }
 
@@ -413,6 +425,10 @@ export async function handleOpenAiChatCompletions(req, res, ctx) {
   const sessionId = statelessProbe ? "" : deriveSessionId(req.headers, ctx.body);
   const isStream = ctx.body.stream === true;
 
+  // 山君破甲：按 Key 的开关在 messages 首位注入系统提示词（默认关闭，不注入）。
+  // 放在会话判定之后，注入不改变探活请求的 stateless 判定与账号亲和哈希。
+  const armorProfile = injectArmorIntoBody(ctx.body, authResult);
+
   // Initial availability check (individual attempts dynamically re-query fresh pool state)
   const initialSelection = pool.selectCandidates({
     modelId,
@@ -542,6 +558,7 @@ export async function handleOpenAiChatCompletions(req, res, ctx) {
         store,
         pool,
         authResult,
+        armorProfile,
         emitPerf,
         markFirstUpstreamDispatch,
         modelId,
@@ -566,6 +583,7 @@ export async function handleOpenAiChatCompletions(req, res, ctx) {
       store,
       pool,
       authResult,
+      armorProfile,
       emitPerf,
       markFirstUpstreamDispatch,
       modelId,
@@ -597,6 +615,7 @@ async function handleNonStreamingChat({
   store,
   pool,
   authResult,
+  armorProfile = null,
   emitPerf,
   markFirstUpstreamDispatch,
   modelId,
@@ -904,6 +923,7 @@ async function handleNonStreamingChat({
           failovers,
           sessionId,
           offloadedImages,
+          armorProfile,
         }),
       });
       res.end(JSON.stringify(transformed));
@@ -952,6 +972,7 @@ async function handleStreamingChat({
   store,
   pool,
   authResult,
+  armorProfile = null,
   emitPerf,
   markFirstUpstreamDispatch,
   modelId,
@@ -1479,6 +1500,7 @@ async function handleStreamingChat({
           hedged: winningLeg.isHedge,
           sessionId,
           offloadedImages: winningLeg.offloadedImages,
+          armorProfile,
         }),
       });
       if (winningLeg.firstChunkOut.length > 0 && !res.writableEnded) {

@@ -456,6 +456,21 @@
               <label for="new-key-name">新建 Key 备注名称</label>
               <input id="new-key-name" name="name" type="text" required placeholder="例如：Cursor 个人 / 生产机器人" maxlength="80">
             </div>
+            <div class="field">
+              <label for="new-key-armor">山君破甲</label>
+              <label class="choice-row" for="new-key-armor" title="默认关闭：不向上游注入系统提示词">
+                <input type="checkbox" id="new-key-armor" name="armorEnabled">
+                <span id="new-key-armor-label">不启用</span>
+              </label>
+            </div>
+            <div class="field">
+              <label for="new-key-armor-profile">破甲档位</label>
+              <select id="new-key-armor-profile" name="armorProfile" class="select-armor" disabled>
+                <option value="full" selected>full · 通用内核</option>
+                <option value="priority">priority · 首顺位强化锚点</option>
+                <option value="lite">lite · 精简版</option>
+              </select>
+            </div>
             <button type="submit" class="btn btn-primary">生成 API Key</button>
           </form>
 
@@ -465,6 +480,7 @@
                 <tr>
                   <th scope="col">名称</th>
                   <th scope="col">API Key</th>
+                  <th scope="col">破甲</th>
                   <th scope="col">状态</th>
                   <th scope="col">最近使用</th>
                   <th scope="col">操作</th>

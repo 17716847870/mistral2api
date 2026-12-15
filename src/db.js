@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { isIP } from "node:net";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { normalizeArmorProfile } from "./armor.js";
 import { DEFAULT_BASE_URL, DEFAULT_GATEWAY_SETTINGS, LEGAL_KEY, normalizeGatewaySettings } from "./config.js";
 
 const HOUR_MS = 3_600_000;
@@ -315,13 +316,17 @@ export class GatewayStore {
   }
 
   #reloadProxyKeysCache() {
-    const rows = this.db.prepare("SELECT id, name, key_hash, enabled FROM proxy_keys").all();
+    const rows = this.db
+      .prepare("SELECT id, name, key_hash, enabled, armor_enabled, armor_profile FROM proxy_keys")
+      .all();
     const map = new Map();
     for (const row of rows) {
       map.set(row.key_hash, {
         id: row.id,
         name: row.name,
         enabled: row.enabled === 1,
+        armorEnabled: row.armor_enabled === 1,
+        armorProfile: normalizeArmorProfile(row.armor_profile),
       });
     }
     this.proxyKeysByHash = map;
@@ -435,6 +440,8 @@ export class GatewayStore {
         key_hash TEXT NOT NULL UNIQUE,
         key_enc TEXT NOT NULL DEFAULT '',
         enabled INTEGER NOT NULL DEFAULT 1,
+        armor_enabled INTEGER NOT NULL DEFAULT 0,
+        armor_profile TEXT NOT NULL DEFAULT 'full',
         last_used_at INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL
       );
@@ -528,6 +535,14 @@ export class GatewayStore {
     const proxyKeyCols = this.db.prepare("PRAGMA table_info(proxy_keys)").all();
     if (!proxyKeyCols.some((c) => c.name === "key_enc")) {
       this.db.exec("ALTER TABLE proxy_keys ADD COLUMN key_enc TEXT NOT NULL DEFAULT ''");
+    }
+
+    // Additive migration: per-key 山君破甲 opt-in (default off = no prompt injection)
+    if (!proxyKeyCols.some((c) => c.name === "armor_enabled")) {
+      this.db.exec("ALTER TABLE proxy_keys ADD COLUMN armor_enabled INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!proxyKeyCols.some((c) => c.name === "armor_profile")) {
+      this.db.exec("ALTER TABLE proxy_keys ADD COLUMN armor_profile TEXT NOT NULL DEFAULT 'full'");
     }
 
     // Additive migration for existing DBs created before first-token latency tracking
@@ -1083,7 +1098,9 @@ export class GatewayStore {
   listProxyKeys() {
     this.flushPendingWrites();
     return this.db
-      .prepare("SELECT id, name, key_prefix, key_enc, enabled, last_used_at, created_at FROM proxy_keys ORDER BY created_at DESC")
+      .prepare(
+        "SELECT id, name, key_prefix, key_enc, enabled, armor_enabled, armor_profile, last_used_at, created_at FROM proxy_keys ORDER BY created_at DESC",
+      )
       .all()
       .map((row) => {
         const secret = row.key_enc ? this.decrypt(row.key_enc) : "";
@@ -1094,14 +1111,18 @@ export class GatewayStore {
           secret,
           canCopy: secret.length > 0,
           enabled: row.enabled === 1,
+          armorEnabled: row.armor_enabled === 1,
+          armorProfile: normalizeArmorProfile(row.armor_profile),
           lastUsedAt: Number(row.last_used_at) || 0,
           createdAt: Number(row.created_at) || 0,
         };
       });
   }
 
-  createProxyKey({ name }) {
+  createProxyKey({ name, armorEnabled = false, armorProfile = "" }) {
     const cleanName = String(name ?? "").trim() || "Gateway API Key";
+    const armorOn = armorEnabled === true;
+    const profile = normalizeArmorProfile(armorProfile);
     const id = `key_${randomUUID().slice(0, 12)}`;
     const plaintext = `mvg-${randomBytes(24).toString("base64url")}`;
     const keyPrefix = `${plaintext.slice(0, 10)}…${plaintext.slice(-4)}`;
@@ -1110,20 +1131,56 @@ export class GatewayStore {
     const now = Date.now();
     this.db
       .prepare(
-        `INSERT INTO proxy_keys (id, name, key_prefix, key_hash, key_enc, enabled, created_at)
-         VALUES (?, ?, ?, ?, ?, 1, ?)`,
+        `INSERT INTO proxy_keys (id, name, key_prefix, key_hash, key_enc, enabled, armor_enabled, armor_profile, created_at)
+         VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)`,
       )
-      .run(id, cleanName, keyPrefix, keyHash, keyEnc, now);
+      .run(id, cleanName, keyPrefix, keyHash, keyEnc, armorOn ? 1 : 0, profile, now);
     this.#reloadProxyKeysCache();
     this.#notifyStateChange("proxy_keys");
     return {
       plaintext,
-      record: { id, name: cleanName, keyPrefix, secret: plaintext, canCopy: true, enabled: true, lastUsedAt: 0, createdAt: now },
+      record: {
+        id,
+        name: cleanName,
+        keyPrefix,
+        secret: plaintext,
+        canCopy: true,
+        enabled: true,
+        armorEnabled: armorOn,
+        armorProfile: profile,
+        lastUsedAt: 0,
+        createdAt: now,
+      },
     };
   }
 
   toggleProxyKey(id, enabled) {
     const info = this.db.prepare("UPDATE proxy_keys SET enabled = ? WHERE id = ?").run(enabled ? 1 : 0, id);
+    if (info.changes > 0) {
+      this.#reloadProxyKeysCache();
+      this.#notifyStateChange("proxy_keys");
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * 更新某个 Key 的破甲开关/档位。两个字段都可单独传。
+   */
+  updateProxyKeyArmor(id, { armorEnabled, armorProfile } = {}) {
+    const sets = [];
+    const args = [];
+    if (typeof armorEnabled === "boolean") {
+      sets.push("armor_enabled = ?");
+      args.push(armorEnabled ? 1 : 0);
+    }
+    if (typeof armorProfile === "string" && armorProfile.trim().length > 0) {
+      sets.push("armor_profile = ?");
+      args.push(normalizeArmorProfile(armorProfile));
+    }
+    if (sets.length === 0) return false;
+    args.push(id);
+    const info = this.db.prepare(`UPDATE proxy_keys SET ${sets.join(", ")} WHERE id = ?`).run(...args);
     if (info.changes > 0) {
       this.#reloadProxyKeysCache();
       this.#notifyStateChange("proxy_keys");
@@ -1149,7 +1206,12 @@ export class GatewayStore {
     const found = this.proxyKeysByHash.get(hash);
     if (!found || !found.enabled) return null;
     this.touchProxyKeyUsed(found.id);
-    return { id: found.id, name: found.name };
+    return {
+      id: found.id,
+      name: found.name,
+      armorEnabled: found.armorEnabled === true,
+      armorProfile: normalizeArmorProfile(found.armorProfile),
+    };
   }
 
   getActiveProxyKeyCount() {
