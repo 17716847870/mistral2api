@@ -1,5 +1,6 @@
 import { LRUCache } from "lru-cache";
 import { runAccountStreamTest } from "./account-test.js";
+import { armorStatus } from "./armor.js";
 import { buildMergedCatalogue, resolveModelEntry } from "./catalogue.js";
 import { APP_VERSION } from "./config.js";
 
@@ -547,12 +548,23 @@ export async function handleAdminApi(
         keys: store.listProxyKeys(),
         staticKeyCount: config.proxyApiKeys.length,
         allowUnauthenticatedProxy: config.allowUnauthenticatedProxy,
+        armor: armorStatus(),
       });
       return;
     }
 
+    // --- 山君破甲 载荷状态 ---------------------------------------------------
+    if (pathname === "/api/armor" && method === "GET") {
+      sendJson(res, 200, { ok: true, armor: armorStatus() });
+      return;
+    }
+
     if (pathname === "/api/api-keys" && method === "POST") {
-      const created = store.createProxyKey({ name: body?.name });
+      const created = store.createProxyKey({
+        name: body?.name,
+        armorEnabled: body?.armorEnabled === true,
+        armorProfile: typeof body?.armorProfile === "string" ? body.armorProfile : "",
+      });
       adminCache?.invalidateAll();
       sendJson(res, 201, { ok: true, key: created.record, plaintext: created.plaintext });
       return;
@@ -562,11 +574,24 @@ export async function handleAdminApi(
     if (keyIdMatch) {
       const keyId = decodeURIComponent(keyIdMatch[1]);
       if (method === "PATCH") {
-        if (typeof body?.enabled !== "boolean") {
-          sendJson(res, 400, { error: "Field `enabled` (boolean) is required." });
+        const hasEnabled = typeof body?.enabled === "boolean";
+        const hasArmorEnabled = typeof body?.armorEnabled === "boolean";
+        const hasArmorProfile = typeof body?.armorProfile === "string" && body.armorProfile.trim().length > 0;
+        if (!hasEnabled && !hasArmorEnabled && !hasArmorProfile) {
+          sendJson(res, 400, {
+            error: "Provide at least one of `enabled` (boolean), `armorEnabled` (boolean), `armorProfile` (string).",
+          });
           return;
         }
-        const ok = store.toggleProxyKey(keyId, body.enabled);
+        let ok = true;
+        if (hasEnabled) ok = store.toggleProxyKey(keyId, body.enabled) && ok;
+        if (hasArmorEnabled || hasArmorProfile) {
+          ok =
+            store.updateProxyKeyArmor(keyId, {
+              ...(hasArmorEnabled ? { armorEnabled: body.armorEnabled } : {}),
+              ...(hasArmorProfile ? { armorProfile: body.armorProfile } : {}),
+            }) && ok;
+        }
         if (!ok) {
           sendJson(res, 404, { error: "API key not found." });
           return;

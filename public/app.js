@@ -2136,7 +2136,7 @@ function renderProxyKeys() {
   const tbody = $("keys-tbody");
   clearNode(tbody);
   if (state.keys.length === 0) {
-    tbody.append(el("tr", null, el("td", { colSpan: 5, className: "empty-state" }, "尚未生成网关 API Key。")));
+    tbody.append(el("tr", null, el("td", { colSpan: 6, className: "empty-state" }, "尚未生成网关 API Key。")));
     return;
   }
 
@@ -2151,6 +2151,39 @@ function renderProxyKeys() {
           "td",
           { dataset: { label: "API Key" }, className: "mono" },
           revealed ? key.secret : key.keyPrefix,
+        ),
+        el(
+          "td",
+          { dataset: { label: "破甲" } },
+          el(
+            "button",
+            {
+              type: "button",
+              className: `chip ${key.armorEnabled ? "chip-warn" : "chip-neutral"}`,
+              title: key.armorEnabled
+                ? `已启用山君破甲（档位 ${key.armorProfile}），点击关闭`
+                : "未启用山君破甲，点击启用",
+              "aria-pressed": String(key.armorEnabled === true),
+              onClick: async () => {
+                try {
+                  const res = await api(`/api/api-keys/${encodeURIComponent(key.id)}`, {
+                    method: "PATCH",
+                    body: JSON.stringify({ armorEnabled: !key.armorEnabled }),
+                  });
+                  state.keys = res.keys;
+                  renderProxyKeys();
+                  showBanner(
+                    !key.armorEnabled
+                      ? `已为「${key.name}」启用山君破甲（${key.armorProfile}）。`
+                      : `已关闭「${key.name}」的山君破甲。`,
+                  );
+                } catch (err) {
+                  showBanner(err.message, "error");
+                }
+              },
+            },
+            key.armorEnabled ? `破甲 · ${key.armorProfile}` : "未启用",
+          ),
         ),
         el(
           "td",
@@ -2694,8 +2727,13 @@ function wireEvents() {
       input.focus();
       return;
     }
+    const armorEnabled = $("new-key-armor").checked === true;
+    const armorProfile = armorEnabled ? $("new-key-armor-profile").value : "";
     try {
-      const res = await api("/api/api-keys", { method: "POST", body: JSON.stringify({ name }) });
+      const res = await api("/api/api-keys", {
+        method: "POST",
+        body: JSON.stringify({ name, armorEnabled, armorProfile }),
+      });
       input.value = "";
       $("created-key-value").value = res.plaintext;
       $("key-created-dialog").showModal();
@@ -2704,6 +2742,17 @@ function wireEvents() {
       showBanner(err.message, "error");
     }
   });
+
+  // 山君破甲：勾选后才允许选档位，默认不启用
+  const armorToggle = $("new-key-armor");
+  const armorProfileSelect = $("new-key-armor-profile");
+  const syncArmorControls = () => {
+    const on = armorToggle.checked === true;
+    armorProfileSelect.disabled = !on;
+    $("new-key-armor-label").textContent = on ? "启用（注入系统提示词）" : "不启用";
+  };
+  armorToggle.addEventListener("change", syncArmorControls);
+  syncArmorControls();
 
   $("btn-copy-created-key").addEventListener("click", () => {
     void copyText($("created-key-value").value, "已复制网关 API Key。");

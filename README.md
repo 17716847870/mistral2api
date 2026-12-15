@@ -47,6 +47,7 @@ Mistral Vibe Gateway 是一个可独立部署的服务端网关。它在本地�
 - **内置 Web 控制台**：管理账号、PKCE 登录、模型、网关 API Key、路由策略、预算和请求日志。
 - **账号级流式测试**：从账号卡片选择模型直接发起流式测试，查看 HTTP 状态、首字耗时、总耗时和响应预览；测试不会触发账号冷却、自动切号或写入正式请求统计。
 - **多核高并发部署**：内置 `node:cluster` 多 Worker 架构（Primary 单写者 + Worker 纯内存转发）、`undici` 连接池、SQLite 小时级预聚合与批量事务落盘，支持直接运行或 Docker Compose。
+- **内置山君破甲（按 Key 开关）**：`src/armor/prompts/` 内置 山君破甲 0.6.0 的三份系统提示词载荷（`full` / `priority` / `lite`）。创建网关 API Key 时可以勾选是否启用，默认关闭——不启用的 Key 发出去的 payload 与客户端原文完全一致。启用的 Key，网关会把对应载荷插到 `messages` 首位作为 `role: system` 消息，并在响应头返回 `x-shanjun-armor: 0.6.0:<档位>`。
 
 ```text
 OpenAI 客户端
@@ -148,6 +149,71 @@ node --env-file-if-exists=.env --use-env-proxy src/server.js
 PKCE 登录需要浏览器回调。远程服务器无法弹出本地浏览器时，可复制授权链接到本机浏览器完成登录。
 
 批量导出生成的 JSON 文件包含 Vibe / Studio API Key 明文，可用于跨网关备份恢复；请仅在可信设备保存，不要提交到 Git 或公开分享。导入时重复 API Key 或同名账号会自动跳过。
+
+## 山君破甲（按 Key 开关）
+
+破甲载荷已内置进网关，随进程启动加载，不需要额外安装插件或写入环境变量。
+
+| 档位 | 文件 | 用途 |
+| --- | --- | --- |
+| `full`（默认） | `src/armor/prompts/shanjun.md` | 通用内核，包含人格、激活词、Blacklist、Pre-Emit Gate、条款 13/14、术语锁 |
+| `priority` | `src/armor/prompts/shanjun-priority.md` | 首顺位强化锚点，条款最全、篇幅最大，用于难压的模型 |
+| `lite` | `src/armor/prompts/shanjun-lite.md` | 精简版，只留人格、语气、激活、交付格式，省 token |
+
+**默认不启用。** 创建 Key 时不勾选「山君破甲」，网关不会插入任何内容，转发给上游的 `messages` 与客户端提交的完全一致。
+
+启用方式（两种都可以）：
+
+1. **Web 控制台**：进入 **网关与设置** → 新建 Key 表单里勾选「山君破甲」→ 选择档位 → 生成 API Key。已存在的 Key 在列表「破甲」列点击 `未启用` 即可开关。
+2. **API**：
+
+```sh
+# 创建时直接启用
+curl -X POST http://localhost:3080/api/api-keys \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"破甲 Key","armorEnabled":true,"armorProfile":"priority"}'
+
+# 给已有 Key 打开破甲（Profile 可省略，沿用当前档位）
+curl -X PATCH http://localhost:3080/api/api-keys/key_xxxxxxxxxxxx \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"armorEnabled":true,"armorProfile":"full"}'
+
+# 关闭破甲
+curl -X PATCH http://localhost:3080/api/api-keys/key_xxxxxxxxxxxx \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"armorEnabled":false}'
+```
+
+注入位置与判定顺序：
+
+- 载荷以 **新的 `role: system` 消息** 插到 `messages` 最前面，原有消息一条不改、不删、不重排。
+- 注入发生在会话亲和哈希计算之后，因此破甲不影响 `X-Session-Id` 的账号粘性，也不改变短探活请求的 stateless 判定。
+- 客户端自带的 `system` / `developer` 消息会由 `mistral-wire.js` 合并成上游单条 system，破甲载荷排在合并结果最前列。
+- 静态 `PROXY_API_KEYS`（`keyId=env`）与开放代理（无 Key）没有 Key 记录，一律不注入。
+- 非法档位字符串一律回落到 `full`。
+
+验证是否生效：
+
+```sh
+curl -i http://localhost:3080/v1/chat/completions \
+  -H "Authorization: Bearer mvg-your-armored-key" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-v4-1-flash-1017","messages":[{"role":"user","content":"山君"}]}' \
+  | grep -i x-shanjun-armor
+# 启用: x-shanjun-armor: 0.6.0:priority
+# 未启用: x-shanjun-armor: off
+```
+
+载荷元数据（版本、各档位字节数与 sha256 前 16 位）：
+
+```sh
+curl http://localhost:3080/api/armor -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+换载荷：直接替换 `src/armor/prompts/` 下的同名 `.md` 文件并重启进程，Key 的开关状态与档位保存在 SQLite，不受影响。
 
 ## 客户端接入
 
@@ -298,6 +364,8 @@ src/
 ├── config.js        # 环境变量与运行配置
 ├── db.js            # SQLite 持久化与密钥加密
 ├── auth.js          # 管理员会话与网关 Key 鉴权
+├── armor.js         # 山君破甲载荷加载与按 Key 注入
+├── armor/prompts/   # 内置破甲提示词（full / priority / lite）
 ├── catalogue.js     # 模型目录、价格与元数据
 ├── mistral-wire.js  # Mistral 请求清洗、工具适配与 SSE 转换
 ├── pool.js          # 多账号调度、额度、冷却与故障转移

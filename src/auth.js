@@ -166,7 +166,13 @@ export class AuthManager {
     if (token) {
       const found = this.store.verifyProxyKey(token);
       if (found) {
-        return { ok: true, keyId: found.id, keyName: found.name };
+        return {
+          ok: true,
+          keyId: found.id,
+          keyName: found.name,
+          armorEnabled: found.armorEnabled === true,
+          armorProfile: found.armorProfile,
+        };
       }
     }
 
