@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { createParser } from "eventsource-parser";
 import { mapReasoningEffort } from "./catalogue.js";
 
 /** Fields Mistral's strict message schema rejects outright (422 extra_forbidden). */
@@ -356,10 +355,11 @@ function stringifyArguments(args) {
  * - Converts inbound `reasoning_content` to Mistral `thinking` content chunks (if replayReasoning)
  * - Strips all undeclared fields to prevent Mistral 422 errors
  */
-export function toMistralMessages(messages, { replayReasoning = true } = {}) {
+function toMistralMessagesWithStats(messages, { replayReasoning = true } = {}) {
   const out = [];
   const idMap = new Map();
   const usedIds = new Set();
+  let imageCount = 0;
 
   const normalizeId = (original) => {
     const key = typeof original === "string" && original.length > 0 ? original : "call";
@@ -387,6 +387,7 @@ export function toMistralMessages(messages, { replayReasoning = true } = {}) {
 
   const flushToolImages = () => {
     if (pendingToolImages.length === 0) return;
+    imageCount += pendingToolImages.length;
     out.push({
       role: "user",
       content: [
@@ -428,7 +429,9 @@ export function toMistralMessages(messages, { replayReasoning = true } = {}) {
         continue;
       }
       const parts = [];
-      for (const block of msg.content) {
+      let hasNonText = false;
+      for (let i = 0; i < msg.content.length; i += 1) {
+        const block = msg.content[i];
         if (typeof block === "string") {
           if (block.length > 0) parts.push({ type: "text", text: block });
           continue;
@@ -441,14 +444,25 @@ export function toMistralMessages(messages, { replayReasoning = true } = {}) {
         const img = normalizeImagePart(block);
         if (img) {
           parts.push(img);
+          imageCount += 1;
+          hasNonText = true;
           continue;
         }
         const text = extractStructuredText(block);
         if (text.length > 0) parts.push({ type: "text", text });
       }
-      const content = parts.every((p) => p.type === "text")
-        ? parts.map((p) => p.text).join("")
-        : parts;
+      let content;
+      if (hasNonText) {
+        content = parts;
+      } else if (parts.length === 0) {
+        content = "";
+      } else if (parts.length === 1) {
+        content = parts[0].text;
+      } else {
+        let joined = "";
+        for (let i = 0; i < parts.length; i += 1) joined += parts[i].text;
+        content = joined;
+      }
       out.push({ role: "user", content });
       continue;
     }
@@ -470,15 +484,20 @@ export function toMistralMessages(messages, { replayReasoning = true } = {}) {
       }
 
       if (Array.isArray(msg.content)) {
-        for (const block of msg.content) {
+        for (let i = 0; i < msg.content.length; i += 1) {
+          const block = msg.content[i];
           if (!block || typeof block !== "object") continue;
           if (block.type === "text" && typeof block.text === "string") {
             text += block.text;
           } else if (block.type === "thinking" && replayReasoning) {
             const items = Array.isArray(block.thinking) ? block.thinking : [];
-            const texts = items
-              .filter((item) => item && typeof item === "object" && typeof item.text === "string" && item.text.length > 0)
-              .map((item) => ({ type: "text", text: item.text }));
+            const texts = [];
+            for (let j = 0; j < items.length; j += 1) {
+              const item = items[j];
+              if (item && typeof item === "object" && typeof item.text === "string" && item.text.length > 0) {
+                texts.push({ type: "text", text: item.text });
+              }
+            }
             if (texts.length > 0) thinking.push({ type: "thinking", thinking: texts });
           } else if (block.type === "reasoning" && replayReasoning && typeof block.text === "string" && block.text.length > 0) {
             thinking.push({ type: "thinking", thinking: [{ type: "text", text: block.text }] });
@@ -488,7 +507,8 @@ export function toMistralMessages(messages, { replayReasoning = true } = {}) {
 
       const toolCalls = [];
       if (Array.isArray(msg.tool_calls)) {
-        for (const call of msg.tool_calls) {
+        for (let i = 0; i < msg.tool_calls.length; i += 1) {
+          const call = msg.tool_calls[i];
           if (!call || typeof call !== "object") continue;
           toolCalls.push({
             id: normalizeId(call.id),
@@ -516,8 +536,8 @@ export function toMistralMessages(messages, { replayReasoning = true } = {}) {
     if (role === "tool") {
       const toolId = normalizeId(msg.tool_call_id);
       if (Array.isArray(msg.content)) {
-        for (const block of msg.content) {
-          const img = normalizeImagePart(block);
+        for (let i = 0; i < msg.content.length; i += 1) {
+          const img = normalizeImagePart(msg.content[i]);
           if (img) pendingToolImages.push(img);
         }
       }
@@ -532,7 +552,11 @@ export function toMistralMessages(messages, { replayReasoning = true } = {}) {
 
   flushToolImages();
   if (system.length > 0) out.unshift({ role: "system", content: system });
-  return out;
+  return { messages: out, imageCount };
+}
+
+export function toMistralMessages(messages, options = {}) {
+  return toMistralMessagesWithStats(messages, options).messages;
 }
 
 /**
@@ -659,15 +683,20 @@ export function prepareMistralPayload(openaiBody, { modelEntry, settings, bucket
     modelEntry?.reasoning === true ||
     (Array.isArray(modelEntry?.levels) && modelEntry.levels.length > 0);
 
-  const rawMessages = toMistralMessages(openaiBody.messages, {
+  const { messages: rawMessages, imageCount } = toMistralMessagesWithStats(openaiBody.messages, {
     replayReasoning: settings.replayReasoning !== false && canThink,
   });
 
-  const { messages, offloadedCount } = offloadExcessImages(rawMessages, {
-    maxImages: settings.imageMaxImages ?? 20,
-    countQuantum: settings.imageCountQuantum ?? 4,
-    policy: settings.imageCapPolicy ?? "offload",
-  });
+  const maxImages = settings.imageMaxImages ?? 20;
+  const imagePolicy = settings.imageCapPolicy ?? "offload";
+  const { messages, offloadedCount } =
+    imagePolicy === "offload" && imageCount > maxImages
+      ? offloadExcessImages(rawMessages, {
+          maxImages,
+          countQuantum: settings.imageCountQuantum ?? 4,
+          policy: imagePolicy,
+        })
+      : { messages: rawMessages, offloadedCount: 0 };
 
   const body = {
     model: openaiBody.model,
@@ -736,7 +765,9 @@ export function prepareMistralPayload(openaiBody, { modelEntry, settings, bucket
     }
   }
 
-  stripWireFieldsInPlace(body);
+  // `toMistralMessagesWithStats` constructs every message and tool_call with a strict
+  // field whitelist (never copying reasoning_content / reasoning / cache_control / provider_metadata),
+  // so an extra full-tree `stripWireFieldsInPlace(body)` pass over large 60K+ token requests is unnecessary.
   const payloadJson = JSON.stringify(body);
   return { payloadJson, body, offloadedImages: offloadedCount };
 }
@@ -821,6 +852,103 @@ export function transformNonStreamingResponse(mistralJson, { reasoningOutputMode
   return { response: { ...mistralJson, choices }, usage };
 }
 
+const FAST_THINKING_PREFIX = '"content":[{"type":"thinking","thinking":[{"type":"text","text":"';
+const FAST_THINKING_SUFFIX = "}]}]";
+const FAST_TEXT_ARRAY_PREFIX = '"content":[{"type":"text","text":"';
+const FAST_TEXT_ARRAY_SUFFIX = "}]";
+
+/**
+ * Scan from the first char after an opening JSON quote `"` to the index of its
+ * matching unescaped closing quote `"`. Returns -1 if unterminated.
+ */
+function scanJsonStringEnd(str, startIdx) {
+  let i = startIdx;
+  const len = str.length;
+  while (i < len) {
+    const ch = str.charCodeAt(i);
+    if (ch === 92) {
+      i += 2;
+      continue;
+    }
+    if (ch === 34) return i;
+    i += 1;
+  }
+  return -1;
+}
+
+function isValidKeyBoundaryBefore(str, idx) {
+  let j = idx - 1;
+  while (j >= 0 && str.charCodeAt(j) <= 32) j -= 1;
+  if (j < 0) return false;
+  const prev = str.charCodeAt(j);
+  return prev === 123 || prev === 44; // '{' or ','
+}
+
+function isValidValueBoundaryAfter(str, idx) {
+  let j = idx;
+  const len = str.length;
+  while (j < len && str.charCodeAt(j) <= 32) j += 1;
+  if (j >= len) return false;
+  const next = str.charCodeAt(j);
+  return next === 125 || next === 44; // '}' or ','
+}
+
+/**
+ * Zero-parse fast rewrite for Mistral's standard compact single-block SSE array chunks:
+ * 1. Thinking chunks (`"content":[{"type":"thinking","thinking":[{"type":"text","text":"..."}]}]`):
+ *    rewritten directly to `"reasoning_content":"..."` (or `"content":"..."` in `think_tags` once open).
+ * 2. Single text-block array chunks (`"content":[{"type":"text","text":"..."}]`):
+ *    rewritten directly to `"content":"..."`.
+ *
+ * Returns the rewritten JSON payload string on exact match, or `null` to fall back
+ * cleanly to JSON.parse for any non-standard shape (empty text, multi-part arrays,
+ * usage, tool_calls, whitespace formatting, etc.).
+ */
+function tryFastRewriteArrayContentChunk(payload, contentIdx, mode, inThinkTag) {
+  if (mode !== "reasoning_content" && mode !== "think_tags") return null;
+
+  // 1. Standard thinking chunk (~70-85% of streaming tokens under reasoning_effort=high)
+  if (payload.startsWith(FAST_THINKING_PREFIX, contentIdx)) {
+    if (mode === "think_tags") {
+      if (!inThinkTag || payload.indexOf('"finish_reason":null', contentIdx) === -1) return null;
+    } else if (payload.indexOf('"reasoning_content"') !== -1) {
+      return null;
+    }
+    if (!isValidKeyBoundaryBefore(payload, contentIdx)) return null;
+    const strStart = contentIdx + FAST_THINKING_PREFIX.length;
+    const strEnd = scanJsonStringEnd(payload, strStart);
+    if (strEnd <= strStart) return null; // empty thinking text -> let JSON path drop field without marking meaningful
+
+    const suffixStart = strEnd + 1;
+    if (!payload.startsWith(FAST_THINKING_SUFFIX, suffixStart)) return null;
+    const afterIdx = suffixStart + FAST_THINKING_SUFFIX.length;
+    if (!isValidValueBoundaryAfter(payload, afterIdx)) return null;
+    if (payload.indexOf('"content"', afterIdx) !== -1) return null;
+
+    const key = mode === "think_tags" ? '"content":' : '"reasoning_content":';
+    return `data: ${payload.slice(0, contentIdx)}${key}${payload.slice(strStart - 1, suffixStart)}${payload.slice(afterIdx)}\n\n`;
+  }
+
+  // 2. Standard single text-block array chunk
+  if (payload.startsWith(FAST_TEXT_ARRAY_PREFIX, contentIdx)) {
+    if (mode === "think_tags" && inThinkTag) return null;
+    if (!isValidKeyBoundaryBefore(payload, contentIdx)) return null;
+    const strStart = contentIdx + FAST_TEXT_ARRAY_PREFIX.length;
+    const strEnd = scanJsonStringEnd(payload, strStart);
+    if (strEnd <= strStart) return null;
+
+    const suffixStart = strEnd + 1;
+    if (!payload.startsWith(FAST_TEXT_ARRAY_SUFFIX, suffixStart)) return null;
+    const afterIdx = suffixStart + FAST_TEXT_ARRAY_SUFFIX.length;
+    if (!isValidValueBoundaryAfter(payload, afterIdx)) return null;
+    if (payload.indexOf('"content"', afterIdx) !== -1) return null;
+
+    return `data: ${payload.slice(0, contentIdx)}"content":${payload.slice(strStart - 1, suffixStart)}${payload.slice(afterIdx)}\n\n`;
+  }
+
+  return null;
+}
+
 function hasArrayContent(payload) {
   let idx = payload.indexOf('"content"');
   while (idx !== -1) {
@@ -851,32 +979,20 @@ export class MistralSseTransformer {
     this.sawMeaningfulOutput = false;
     this.toolIndexMap = new Map();
     this.nextToolIndex = 0;
-    this._outBuffer = "";
-    this.parser = createParser({
-      onEvent: (event) => {
-        const transformed = this.#processPayload(event.data);
-        if (transformed) this._outBuffer += transformed;
-      },
-    });
+    this._buf = "";
+    this._dataLines = [];
   }
 
   push(uint8Chunk) {
     const decoded = this.decoder.decode(uint8Chunk, { stream: true });
     if (decoded.length === 0) return "";
-    this._outBuffer = "";
-    this.parser.feed(decoded);
-    const out = this._outBuffer;
-    this._outBuffer = "";
-    return out;
+    return this.#feedText(decoded, false);
   }
 
   flush() {
-    this._outBuffer = "";
     const tail = this.decoder.decode();
-    // Feed trailing bytes + event terminator so any final event without trailing blank line flushes cleanly
-    this.parser.feed(`${tail}\n\n`);
-    let out = this._outBuffer;
-    this._outBuffer = "";
+    // Append event terminator so any final event without trailing blank line flushes cleanly
+    let out = this.#feedText(`${tail}\n\n`, true);
     if (!this.sentDone) {
       this.sentDone = true;
       out += "data: [DONE]\n\n";
@@ -884,8 +1000,89 @@ export class MistralSseTransformer {
     return out;
   }
 
+  #dispatchDataLines() {
+    const count = this._dataLines.length;
+    if (count === 0) return "";
+    const payload = count === 1 ? this._dataLines[0] : this._dataLines.join("\n");
+    this._dataLines.length = 0;
+    return this.#processPayload(payload);
+  }
+
+  #feedText(chunk, isFlush) {
+    let out = "";
+    let pos = 0;
+    const len = chunk.length;
+
+    // Ultra-fast framing path when no partial line/event is buffered and chunk has no CR:
+    // handles single and coalesced `data: ...\n\n` frames with zero intermediate allocations.
+    if (this._buf.length === 0 && this._dataLines.length === 0 && chunk.indexOf("\r") === -1) {
+      while (pos < len) {
+        if (
+          chunk.charCodeAt(pos) === 100 && // 'd'
+          chunk.startsWith("data:", pos)
+        ) {
+          const nl = chunk.indexOf("\n", pos + 5);
+          if (nl === -1) break;
+          if (nl + 1 < len && chunk.charCodeAt(nl + 1) === 10) {
+            const dataStart = chunk.charCodeAt(pos + 5) === 32 ? pos + 6 : pos + 5;
+            const piece = this.#processPayload(chunk.slice(dataStart, nl));
+            if (piece.length > 0) out += piece;
+            pos = nl + 2;
+            continue;
+          }
+        }
+        break;
+      }
+      if (pos === len) return out;
+    }
+
+    // Standard WHATWG SSE line parser fallback for partial TCP packets, CRLF,
+    // comments (`: ...`), `event:` / `id:` lines, and multi-line `data:` events.
+    const text = this._buf.length > 0 ? this._buf + (pos > 0 ? chunk.slice(pos) : chunk) : pos > 0 ? chunk.slice(pos) : chunk;
+    this._buf = "";
+    let lineStart = 0;
+    const tlen = text.length;
+
+    for (let i = 0; i < tlen; i += 1) {
+      const ch = text.charCodeAt(i);
+      if (ch !== 10 && ch !== 13) continue;
+      // Hold a trailing '\r' until the next chunk arrives (may be a split '\r\n') unless flushing.
+      if (ch === 13 && i + 1 === tlen && !isFlush) {
+        this._buf = text.slice(lineStart);
+        return out;
+      }
+
+      const line = text.slice(lineStart, i);
+      if (ch === 13 && i + 1 < tlen && text.charCodeAt(i + 1) === 10) {
+        i += 1;
+      }
+      lineStart = i + 1;
+
+      if (line.length === 0) {
+        const piece = this.#dispatchDataLines();
+        if (piece.length > 0) out += piece;
+        continue;
+      }
+      if (line.charCodeAt(0) === 58) continue; // SSE comment line (':...')
+      if (line.startsWith("data:")) {
+        const valStart = line.charCodeAt(5) === 32 ? 6 : 5;
+        this._dataLines.push(line.slice(valStart));
+      } else if (line === "data") {
+        this._dataLines.push("");
+      }
+    }
+
+    if (lineStart < tlen) {
+      this._buf = text.slice(lineStart);
+    }
+    return out;
+  }
+
   #processPayload(rawPayload) {
-    const payload = typeof rawPayload === "string" ? rawPayload.trim() : "";
+    if (typeof rawPayload !== "string" || rawPayload.length === 0) return "";
+    const firstCh = rawPayload.charCodeAt(0);
+    const lastCh = rawPayload.charCodeAt(rawPayload.length - 1);
+    const payload = firstCh <= 32 || lastCh <= 32 ? rawPayload.trim() : rawPayload;
     if (payload.length === 0) return "";
     if (payload === "[DONE]") {
       this.sentDone = true;
@@ -893,20 +1090,27 @@ export class MistralSseTransformer {
       return "data: [DONE]\n\n";
     }
 
-    // Zero-parse fast path for plain-text SSE chunks (95%+ of streaming tokens) once
-    // meaningful output has already been observed (so empty leading role chunks do not
-    // prematurely trigger first-token commit or disarm pre-first-token timeout failover).
-    const hasUsage = payload.indexOf('"usage"') !== -1;
-    if (this.sawMeaningfulOutput) {
+    // Zero-parse fast paths for streaming SSE chunks (plain-text tokens AND compact
+    // single-block thinking / text array chunks) to avoid JSON.parse + JSON.stringify
+    // + V8 object allocations on tens of thousands of chunks per second.
+    if (payload.indexOf('"usage"') === -1) {
       if (this.mode === "mistral_native") {
-        if (!hasUsage) return `data: ${payload}\n\n`;
-      } else if (
-        !hasUsage &&
-        payload.indexOf('"tool_calls"') === -1 &&
-        (this.mode === "reasoning_content" || !this.inThinkTag) &&
-        !hasArrayContent(payload)
-      ) {
-        return `data: ${payload}\n\n`;
+        if (this.sawMeaningfulOutput) return `data: ${payload}\n\n`;
+      } else if (payload.indexOf('"tool_calls"') === -1) {
+        const compactArrayIdx = payload.indexOf('"content":[');
+        if (compactArrayIdx !== -1) {
+          const fastLine = tryFastRewriteArrayContentChunk(payload, compactArrayIdx, this.mode, this.inThinkTag);
+          if (fastLine !== null) {
+            this.sawMeaningfulOutput = true;
+            return fastLine;
+          }
+        } else if (
+          this.sawMeaningfulOutput &&
+          (this.mode === "reasoning_content" || !this.inThinkTag) &&
+          !hasArrayContent(payload)
+        ) {
+          return `data: ${payload}\n\n`;
+        }
       }
     }
 
@@ -981,7 +1185,9 @@ export class MistralSseTransformer {
           answerText += item.text;
         }
       }
-      delete delta.content;
+      // Assign undefined instead of `delete delta.content` so V8 keeps Fast Properties
+      // while JSON.stringify still omits `content` identically.
+      delta.content = undefined;
 
       if (this.mode === "think_tags") {
         let combined = "";

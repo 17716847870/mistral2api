@@ -18,7 +18,7 @@ ENV NODE_ENV=production \
     PORT=3080 \
     DATA_DIR=/app/data \
     WORKERS=auto \
-    UV_THREADPOOL_SIZE=32 \
+    UV_THREADPOOL_SIZE=8 \
     NODE_OPTIONS=--max-semi-space-size=64
 
 EXPOSE 3080

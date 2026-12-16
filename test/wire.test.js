@@ -415,4 +415,135 @@ describe("Mistral wire translation & cache safety", () => {
     assert.ok(tokenOut.includes('"content":"Hi"'));
     assert.equal(roleSse.sawMeaningfulOutput, true);
   });
+
+  it("handles zero-parse thinking & text-array SSE fast paths identically to JSON path across edge cases", () => {
+    const enc = new TextEncoder();
+
+    // 1. Real Mistral compact thinking wire format with escaped quotes, backslashes, fake closing brackets, and padding field `p`
+    const realChunks = [
+      'data: {"id":"aeef","object":"chat.completion.chunk","created":1797388814,"model":"deepseek-v4-1-flash-1017","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}\n\n',
+      'data: {"id":"aeef","object":"chat.completion.chunk","created":1797388814,"model":"deepseek-v4-1-flash-1017","choices":[{"index":0,"delta":{"index":0,"content":[{"type":"thinking","thinking":[{"type":"text","text":"We \\"quote\\" }]}] \\\\ end"}]}]},"finish_reason":null}],"p":"abc"}\n\n',
+      'data: {"id":"aeef","object":"chat.completion.chunk","created":1797388814,"model":"deepseek-v4-1-flash-1017","choices":[{"index":0,"delta":{"index":0,"content":[{"type":"thinking","thinking":[{"type":"text","text":""}]}]},"finish_reason":null}]}\n\n',
+      'data: {"id":"aeef","object":"chat.completion.chunk","created":1797388814,"model":"deepseek-v4-1-flash-1017","choices":[{"index":0,"delta":{"index":0,"content":[{"type":"text","text":"Answer: 323"}]},"finish_reason":null}],"p":"def"}\n\n',
+      'data: {"id":"aeef","object":"chat.completion.chunk","created":1797388814,"model":"deepseek-v4-1-flash-1017","choices":[{"index":0,"delta":{"index":0,"content":[{"type":"thinking","thinking":[{"type":"text","text":"t1"}]},{"type":"text","text":"a1"}]},"finish_reason":null}]}\n\n',
+      'data: {"id":"aeef","object":"chat.completion.chunk","created":1797388814,"model":"deepseek-v4-1-flash-1017","choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":500,"completion_tokens":50,"total_tokens":550,"prompt_tokens_details":{"cached_tokens":400}}}\n\n',
+      "data: [DONE]\n\n",
+    ];
+
+    const sse = new MistralSseTransformer({ reasoningOutputMode: "reasoning_content" });
+    const parsedEvents = [];
+    for (let i = 0; i < realChunks.length; i += 1) {
+      const out = sse.push(enc.encode(realChunks[i]));
+      if (i === 0) assert.equal(sse.sawMeaningfulOutput, false);
+      if (i === 1) assert.equal(sse.sawMeaningfulOutput, true);
+      for (const line of out.split("\n")) {
+        if (!line.startsWith("data: ") || line === "data: [DONE]") continue;
+        parsedEvents.push(JSON.parse(line.slice(6)));
+      }
+    }
+
+    assert.equal(parsedEvents[1].choices[0].delta.reasoning_content, 'We "quote" }]}] \\ end');
+    assert.equal("content" in parsedEvents[1].choices[0].delta, false);
+    assert.equal(parsedEvents[1].p, "abc");
+    // Empty thinking chunk falls back cleanly and omits reasoning_content
+    assert.equal("reasoning_content" in parsedEvents[2].choices[0].delta, false);
+    assert.equal("content" in parsedEvents[2].choices[0].delta, false);
+    // Single text-array chunk fast-rewrites to string content
+    assert.equal(parsedEvents[3].choices[0].delta.content, "Answer: 323");
+    // Multi-part array falls back cleanly to JSON path
+    assert.equal(parsedEvents[4].choices[0].delta.reasoning_content, "t1");
+    assert.equal(parsedEvents[4].choices[0].delta.content, "a1");
+    // Usage still captured accurately
+    assert.deepEqual(sse.usage, { inputTokens: 100, cacheReadTokens: 400, outputTokens: 50, totalTokens: 550 });
+
+    // 2. Empty leading thinking chunk MUST NOT mark sawMeaningfulOutput
+    const emptyLead = new MistralSseTransformer({ reasoningOutputMode: "reasoning_content" });
+    emptyLead.push(
+      enc.encode(
+        'data: {"id":"e1","choices":[{"index":0,"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":""}]}]},"finish_reason":null}]}\n\n',
+      ),
+    );
+    assert.equal(emptyLead.sawMeaningfulOutput, false);
+
+    // 3. think_tags mode opens <think>, fast-streams middle thinking chunks, and closes </think> before answer or finish
+    const tagSse = new MistralSseTransformer({ reasoningOutputMode: "think_tags" });
+    const tOut1 = tagSse.push(
+      enc.encode(
+        'data: {"id":"t1","choices":[{"index":0,"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"step1"}]}]},"finish_reason":null}]}\n\n',
+      ),
+    );
+    const tOut2 = tagSse.push(
+      enc.encode(
+        'data: {"id":"t1","choices":[{"index":0,"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":" step2"}]}]},"finish_reason":null}]}\n\n',
+      ),
+    );
+    const tOut3 = tagSse.push(
+      enc.encode(
+        'data: {"id":"t1","choices":[{"index":0,"delta":{"content":[{"type":"text","text":"done"}]},"finish_reason":"stop"}]}\n\n',
+      ),
+    );
+    assert.equal(JSON.parse(tOut1.slice(6)).choices[0].delta.content, "<think>\nstep1");
+    assert.equal(JSON.parse(tOut2.slice(6)).choices[0].delta.content, " step2");
+    assert.equal(JSON.parse(tOut3.slice(6)).choices[0].delta.content, "\n</think>\ndone");
+
+    // 4. Consolidated single-pass image counting triggers offload identically when >20 images (including tool images)
+    const modelEntry = resolveModelEntry("deepseek-v4-1-flash-1017");
+    const msgsWith21Images = [];
+    for (let i = 0; i < 19; i += 1) {
+      msgsWith21Images.push({
+        role: "user",
+        content: [
+          { type: "text", text: `u${i}` },
+          { type: "image_url", image_url: { url: `data:image/png;base64,U${i}` } },
+        ],
+      });
+    }
+    msgsWith21Images.push({
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: "call_img_1", type: "function", function: { name: "snap", arguments: "{}" } }],
+    });
+    msgsWith21Images.push({
+      role: "tool",
+      tool_call_id: "call_img_1",
+      content: [
+        { type: "text", text: "two images" },
+        { type: "image_url", image_url: { url: "data:image/png;base64,T1" } },
+        { type: "image_url", image_url: { url: "data:image/png;base64,T2" } },
+      ],
+    });
+    const prepared = prepareMistralPayload(
+      { model: "deepseek-v4-1-flash-1017", messages: msgsWith21Images, stream: true },
+      { modelEntry, settings: DEFAULT_GATEWAY_SETTINGS },
+    );
+    assert.equal(prepared.offloadedImages, 4);
+    // Ensure forbidden wire fields on inbound messages are still absent in final JSON
+    const cleanCheck = prepareMistralPayload(
+      {
+        model: "deepseek-v4-1-flash-1017",
+        messages: [
+          { role: "user", content: [{ type: "text", text: "hi" }], cache_control: { type: "ephemeral" } },
+          { role: "assistant", content: "ok", reasoning_content: "secret", provider_metadata: { foo: 1 } },
+        ],
+      },
+      { modelEntry, settings: DEFAULT_GATEWAY_SETTINGS },
+    );
+    assert.equal(cleanCheck.payloadJson.includes("cache_control"), false);
+    assert.equal(cleanCheck.payloadJson.includes("provider_metadata"), false);
+    assert.equal(cleanCheck.payloadJson.includes("reasoning_content"), false);
+
+    // 5. SSE framing handles coalesced frames, keep-alive comments, multi-line data:, and split CRLF
+    const frameSse = new MistralSseTransformer({ reasoningOutputMode: "reasoning_content" });
+    const f1 = frameSse.push(
+      enc.encode(
+        ': keep-alive\n\ndata: {"id":"m1","choices":[{"index":0,"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"A"}]}]},"finish_reason":null}]}\n\ndata: {"id":"m1","choices":[{"index":0,"delta":{"content":"B"},"finish_reason":null}]}\n\n',
+      ),
+    );
+    assert.ok(f1.includes('"reasoning_content":"A"'));
+    assert.ok(f1.includes('"content":"B"'));
+    const f2 = frameSse.push(enc.encode('data: {"id":"m1","choices":[{"index":0,\r'));
+    assert.equal(f2, "");
+    const f3 = frameSse.push(enc.encode('\ndata: "delta":{"content":"C"},"finish_reason":null}]}\r\n\r\n'));
+    assert.ok(f3.includes('"content":"C"'));
+  });
 });
