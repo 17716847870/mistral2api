@@ -271,6 +271,9 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
   });
 
   it("serves /health and Web UI assets with strict CSP", async () => {
+    // Must stay 0 so Node's HTTP server never emits empty-body 503 on reused proxy Keep-Alive sockets
+    assert.equal(app.server.maxRequestsPerSocket, 0);
+
     const health = await fetch(`${appBase}/health`).then((r) => r.json());
     assert.equal(health.ok, true);
     assert.equal(health.pool.total, 0);

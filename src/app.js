@@ -348,12 +348,15 @@ export function createGatewayApp(config, options = {}) {
     }
   });
 
-  // Allow long-running streaming responses while rotating Keep-Alive sockets periodically
-  // so cluster.SCHED_RR distributes traffic evenly across all workers instead of pinning.
+  // Allow long-running streaming responses and keep maxRequestsPerSocket = 0.
+  // Node.js rejects request #(maxRequestsPerSocket + 1) on a reused Keep-Alive socket
+  // with an empty-body HTTP 503 before invoking our handler, which collides with upstream
+  // reverse proxies (e.g. Nginx keepalive pools). Periodic socket rotation should be
+  // controlled cleanly by the reverse proxy's `keepalive_requests` instead.
   server.requestTimeout = 0;
   server.headersTimeout = 60_000;
   server.keepAliveTimeout = 65_000;
-  server.maxRequestsPerSocket = 200;
+  server.maxRequestsPerSocket = 0;
 
   // Lightweight native C++ event-loop delay sampler for standalone (single-process) mode.
   // In cluster mode, each worker reports its own event-loop delay inside metrics_batch IPC.
