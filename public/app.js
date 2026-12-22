@@ -532,10 +532,35 @@ function buildCompactMeter(label, meter, failed = false) {
     meter && typeof meter.resetAt === "string" && Number.isFinite(Date.parse(meter.resetAt))
       ? `重置于 ${new Date(meter.resetAt).toISOString().slice(0, 10)}`
       : "";
+  const subWindowNodes = [];
+  const subWindowTitles = [];
+  if (meter && Array.isArray(meter.windows)) {
+    for (const w of meter.windows) {
+      if (!w || typeof w !== "object") continue;
+      const wPct = typeof w.percent === "number" ? Math.max(0, Math.min(100, w.percent)) : null;
+      if (wPct === null) continue;
+      const wName = w.name === "week" ? "本周" : w.name === "day" ? "今日" : w.name || "周期";
+      const wResetMs = typeof w.resetAt === "string" ? Date.parse(w.resetAt) : NaN;
+      const wReset = Number.isFinite(wResetMs)
+        ? ` · ${new Date(wResetMs).toLocaleString("zh-CN", {
+            month: "2-digit",
+            day: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+          })} 重置`
+        : "";
+      const text = `${wName} ${wPct.toFixed(1)}%${wReset}`;
+      subWindowTitles.push(text);
+      subWindowNodes.push(
+        el("span", { className: `meter-compact-reset${wPct >= 90 ? " meter-pct hot" : ""}` }, text),
+      );
+    }
+  }
+  const titleParts = [resetDate ? `${label}: ${moneyText} (${resetDate})` : `${label}: ${moneyText}`, ...subWindowTitles];
 
   return el(
     "div",
-    { className: "meter-compact", title: resetDate ? `${label}: ${moneyText} (${resetDate})` : `${label}: ${moneyText}` },
+    { className: "meter-compact", title: titleParts.join(" | ") },
     el(
       "div",
       { className: "meter-compact-head" },
@@ -548,6 +573,7 @@ function buildCompactMeter(label, meter, failed = false) {
       value: String(pct === null ? 0 : pct),
       "aria-label": `${label}: ${pct === null ? "未读取" : pct.toFixed(1) + "%"}`,
     }),
+    ...subWindowNodes,
     resetDate ? el("span", { className: "meter-compact-reset" }, resetDate) : null,
   );
 }

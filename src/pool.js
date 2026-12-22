@@ -79,10 +79,65 @@ function readLimitPair(headers, limitNames, remainingNames, resetNames) {
   };
 }
 
+function parseBudgetWindows(rawWindows) {
+  if (!Array.isArray(rawWindows)) return [];
+  const out = [];
+  for (const w of rawWindows) {
+    if (!w || typeof w !== "object") continue;
+    const name = typeof w.name === "string" ? w.name.trim().toLowerCase() : "";
+    const percent =
+      typeof w.usage_percentage === "number" && Number.isFinite(w.usage_percentage)
+        ? w.usage_percentage
+        : undefined;
+    const resetAt =
+      typeof w.resets_at === "string"
+        ? w.resets_at
+        : typeof w.reset_at === "string"
+          ? w.reset_at
+          : undefined;
+    const total = typeof w.amount === "number" && Number.isFinite(w.amount) ? w.amount : undefined;
+    const used = typeof w.used === "number" && Number.isFinite(w.used) ? w.used : undefined;
+    if (!name && percent === undefined && !resetAt) continue;
+    out.push({
+      name: name || "window",
+      ...(percent !== undefined ? { percent } : {}),
+      ...(resetAt ? { resetAt } : {}),
+      ...(total !== undefined ? { total } : {}),
+      ...(used !== undefined ? { used } : {}),
+    });
+  }
+  return out;
+}
+
+function isMeterWindowExhausted(meter) {
+  if (!meter || typeof meter !== "object") return false;
+  if (typeof meter.percent === "number" && meter.percent >= 99.9) return true;
+  if (Array.isArray(meter.windows)) {
+    for (const w of meter.windows) {
+      if (w && typeof w.percent === "number" && w.percent >= 99.9) return true;
+    }
+  }
+  return false;
+}
+
+function effectiveMeterPercent(meter) {
+  if (!meter || typeof meter !== "object") return undefined;
+  let maxPct = typeof meter.percent === "number" && Number.isFinite(meter.percent) ? meter.percent : undefined;
+  if (Array.isArray(meter.windows)) {
+    for (const w of meter.windows) {
+      if (w && typeof w.percent === "number" && Number.isFinite(w.percent)) {
+        maxPct = maxPct === undefined ? w.percent : Math.max(maxPct, w.percent);
+      }
+    }
+  }
+  return maxPct;
+}
+
 export function meterOf(budget) {
   if (!budget || typeof budget !== "object") return null;
   const percent = typeof budget.usage_percentage === "number" ? budget.usage_percentage : undefined;
   const total = typeof budget.initial_budget === "number" ? budget.initial_budget : undefined;
+  const subWindows = parseBudgetWindows(budget.windows).filter((w) => w.name !== "month");
   return {
     percent,
     total,
@@ -90,6 +145,7 @@ export function meterOf(budget) {
     currency: typeof budget.currency === "string" ? budget.currency : "USD",
     resetAt: typeof budget.reset_at === "string" ? budget.reset_at : undefined,
     paygEnabled: budget.payg_enabled === true,
+    ...(subWindows.length > 0 ? { windows: subWindows } : {}),
   };
 }
 
@@ -524,21 +580,28 @@ export class AccountPool {
         return Boolean(acc.budgetUpdatedAt > 0 && !acc.budgetError && !acc.studioApiKey);
       }
       if (typeof acc.apiMeter.total === "number" && acc.apiMeter.total <= 0) return true;
-      const pct = acc.apiMeter.percent;
-      if (typeof pct !== "number") return false;
-      return pct >= 99.9;
+      return isMeterWindowExhausted(acc.apiMeter);
     }
-    const pct = acc.vibe?.percent;
-    if (typeof pct !== "number") return false;
-    if (acc.vibe?.paygEnabled || acc.vibePayg) return false;
-    if (typeof acc.vibe?.total === "number" && acc.vibe.total <= 0) return true;
-    return pct >= 99.9;
+    if (!acc.vibe) return false;
+    if (acc.vibe.paygEnabled || acc.vibePayg) return false;
+    if (typeof acc.vibe.total === "number" && acc.vibe.total <= 0) return true;
+    return isMeterWindowExhausted(acc.vibe);
   }
 
   #isMeterPastReset(meter, now, lastReadAt) {
-    if (!meter || typeof meter.resetAt !== "string") return false;
-    const resetMs = Date.parse(meter.resetAt);
-    return Number.isFinite(resetMs) && resetMs <= now && lastReadAt < resetMs;
+    if (!meter || typeof meter !== "object") return false;
+    const isIsoPast = (iso) => {
+      if (typeof iso !== "string") return false;
+      const resetMs = Date.parse(iso);
+      return Number.isFinite(resetMs) && resetMs <= now && lastReadAt < resetMs;
+    };
+    if (isIsoPast(meter.resetAt)) return true;
+    if (Array.isArray(meter.windows)) {
+      for (const w of meter.windows) {
+        if (w && isIsoPast(w.resetAt)) return true;
+      }
+    }
+    return false;
   }
 
   #isAccountSnapshotExhausted(acc) {
@@ -663,7 +726,8 @@ export class AccountPool {
 
     const usagePctFor = (acc, bucket) => {
       const meter = bucket === "api" ? acc.apiMeter : acc.vibe;
-      return typeof meter?.percent === "number" ? meter.percent : 50;
+      const pct = effectiveMeterPercent(meter);
+      return typeof pct === "number" ? pct : 50;
     };
 
     const softCap = Number.isFinite(settings.maxConcurrentPerAccount) ? settings.maxConcurrentPerAccount : 0;

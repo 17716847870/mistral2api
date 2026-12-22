@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { loadConfig } from "../src/config.js";
 import { GatewayStore } from "../src/db.js";
-import { AccountPool, describeFetchError } from "../src/pool.js";
+import { AccountPool, describeFetchError, meterOf } from "../src/pool.js";
 
 describe("AccountPool scheduling, dual-bucket fallback, and failure handling", () => {
   it("includes the underlying transport cause in budget fetch errors", () => {
@@ -942,6 +942,163 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
       assert.equal(summary.counts.quotaExhausted, 1);
       assert.equal(summary.counts.coolingDown, 0);
       assert.equal(summary.accounts[0].snapshotExhausted, true);
+    } finally {
+      srv.close();
+    }
+  });
+
+  it("treats MAX weekly window exhaustion as vibe-exhausted, switches cleanly to Studio/API, and re-probes past week reset", async () => {
+    const futureMonth = new Date(Date.now() + 20 * 24 * 3600 * 1000).toISOString();
+    const futureWeek = new Date(Date.now() + 5 * 24 * 3600 * 1000).toISOString();
+    const pastWeek = new Date(Date.now() - 60_000).toISOString();
+
+    // 1. meterOf keeps non-month sub-windows (week) and omits month-only windows
+    const maxMeter = meterOf({
+      usage_percentage: 33.3,
+      initial_budget: 1499.8,
+      currency: "USD",
+      reset_at: futureMonth,
+      payg_enabled: false,
+      windows: [
+        { name: "month", amount: 1499.8, used: 500, usage_percentage: 33.3, resets_at: futureMonth },
+        { name: "week", amount: null, used: null, usage_percentage: 100, resets_at: futureWeek },
+      ],
+    });
+    assert.equal(maxMeter.percent, 33.3);
+    assert.equal(maxMeter.windows?.length, 1);
+    assert.equal(maxMeter.windows[0].name, "week");
+    assert.equal(maxMeter.windows[0].percent, 100);
+    assert.equal(maxMeter.windows[0].resetAt, futureWeek);
+
+    const proMeter = meterOf({
+      usage_percentage: 40,
+      initial_budget: 300,
+      currency: "USD",
+      reset_at: futureMonth,
+      windows: [{ name: "month", amount: 300, used: 120, usage_percentage: 40, resets_at: futureMonth }],
+    });
+    assert.equal(proMeter.windows, undefined);
+
+    // 2. Live 402 on MAX vibe weekly cap -> force-refresh sees month=33.3% + week=100% -> routes directly to Studio/API without 402 loop
+    const http = await import("node:http");
+    let budgetReads = 0;
+    const srv = http.createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      if (req.url === "/v1/billing/subscription") {
+        res.end(JSON.stringify({ plan_name: "MAX", payg_enabled: false, vibe_payg_enabled: false }));
+        return;
+      }
+      if (req.url === "/v1/billing/budget") {
+        budgetReads += 1;
+        res.end(
+          JSON.stringify({
+            vibe_budget: {
+              usage_percentage: 33.3,
+              initial_budget: 1499.8,
+              currency: "USD",
+              reset_at: futureMonth,
+              windows: [
+                { name: "month", amount: 1499.8, used: 500, usage_percentage: 33.3, resets_at: futureMonth },
+                { name: "week", amount: null, used: null, usage_percentage: 100, resets_at: futureWeek },
+              ],
+            },
+            api_budget: {
+              usage_percentage: 40,
+              initial_budget: 74.99,
+              currency: "USD",
+              reset_at: futureMonth,
+            },
+          }),
+        );
+        return;
+      }
+      res.end("{}");
+    });
+    await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const baseURL = `http://127.0.0.1:${srv.address().port}/v1`;
+
+    try {
+      const { store, pool } = setupPool();
+      const maxAcc = store.createAccount({ name: "MaxWeekly", apiKey: "k-max", baseURL });
+      store.updateAccountBudget(maxAcc.id, {
+        at: Date.now(),
+        plan: "MAX",
+        vibe: {
+          percent: 33.0,
+          used: 495,
+          total: 1499.8,
+          currency: "USD",
+          resetAt: futureMonth,
+          windows: [{ name: "week", percent: 99.0, resetAt: futureWeek }],
+        },
+        apiMeter: { percent: 40, used: 30, total: 74.99, currency: "USD", resetAt: futureMonth },
+      });
+
+      const failRes = pool.recordAccountFailure(maxAcc.id, {
+        status: 402,
+        bodyText: '{"object":"error","message":"Weekly budget exceeded."}',
+        bucket: "vibe",
+      });
+      assert.equal(failRes.sameAccountBucketFailover, true);
+
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.equal(budgetReads, 1);
+
+      // Snapshot must now show vibe exhausted via week=100%, so candidates jump straight to Studio/API ("api")
+      const sel = pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" });
+      assert.equal(sel.candidates.length, 1);
+      assert.equal(sel.candidates[0].account.id, maxAcc.id);
+      assert.equal(sel.candidates[0].bucket, "api");
+
+      const summary = pool.getPoolSummary();
+      assert.equal(summary.counts.healthy, 1);
+      assert.equal(summary.counts.quotaExhausted, 0);
+      assert.equal(summary.accounts[0].activeBucket, "api");
+      assert.equal(summary.accounts[0].snapshotExhausted, false);
+
+      // 3. When both week=100% AND Studio/API=100%, account is quotaExhausted, skipped before week reset, and re-probed once pastWeek passes
+      const maxDualExhausted = store.createAccount({ name: "MaxDualExhausted", apiKey: "k-max-2" });
+      const maxWeekResetDue = store.createAccount({ name: "MaxWeekResetDue", apiKey: "k-max-3" });
+      store.updateAccountBudget(maxDualExhausted.id, {
+        at: Date.now(),
+        plan: "MAX",
+        vibe: {
+          percent: 33.3,
+          used: 500,
+          total: 1499.8,
+          currency: "USD",
+          resetAt: futureMonth,
+          windows: [{ name: "week", percent: 100, resetAt: futureWeek }],
+        },
+        apiMeter: { percent: 100, used: 74.99, total: 74.99, currency: "USD", resetAt: futureMonth },
+      });
+      store.updateAccountBudget(maxWeekResetDue.id, {
+        at: Date.now() - 120_000,
+        plan: "MAX",
+        vibe: {
+          percent: 33.3,
+          used: 500,
+          total: 1499.8,
+          currency: "USD",
+          resetAt: futureMonth,
+          windows: [{ name: "week", percent: 100, resetAt: pastWeek }],
+        },
+        apiMeter: { percent: 100, used: 74.99, total: 74.99, currency: "USD", resetAt: futureMonth },
+      });
+
+      const summary2 = pool.getPoolSummary();
+      assert.equal(summary2.counts.quotaExhausted, 2);
+      assert.equal(summary2.counts.healthy, 1);
+
+      const refreshedIds = [];
+      pool.refreshAccountBudget = async (id) => {
+        refreshedIds.push(id);
+        return store.getAccount(id);
+      };
+      await pool.refreshAllBudgets();
+      assert.equal(refreshedIds.includes(maxDualExhausted.id), false);
+      assert.equal(refreshedIds.includes(maxWeekResetDue.id), true);
+      assert.equal(refreshedIds.includes(maxAcc.id), true);
     } finally {
       srv.close();
     }
