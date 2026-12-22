@@ -1184,6 +1184,26 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
     });
     assert.equal(pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" }).candidates[0].account.id, maxAcc.id);
 
+    // TPM near-limit immediately yields, then conservatively resumes after ~8s of token-bucket refill instead of waiting 60s
+    pool.applyRemoteRateLimits(maxAcc.id, null);
+    pool.applyRemoteRateLimits(maxAcc.id, {
+      rpm: { limit: 120, remaining: 90 },
+      tpm: { limit: 750_000, remaining: 48_000 },
+      retryUntil: 0,
+      status: 200,
+      at: Date.now(),
+    });
+    assert.notEqual(pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" }).candidates[0].account.id, maxAcc.id);
+    pool.applyRemoteRateLimits(maxAcc.id, null);
+    pool.applyRemoteRateLimits(maxAcc.id, {
+      rpm: { limit: 120, remaining: 90 },
+      tpm: { limit: 750_000, remaining: 48_000 },
+      retryUntil: 0,
+      status: 200,
+      at: Date.now() - 8_000,
+    });
+    assert.equal(pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" }).candidates[0].account.id, maxAcc.id);
+
     // If MAX hits a transient failure, it loses fast-lane priority and is demoted behind healthy accounts
     pool.recordAccountFailure(maxAcc.id, { status: 502, bodyText: "bad gateway" });
     assert.notEqual(pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" }).candidates[0].account.id, maxAcc.id);

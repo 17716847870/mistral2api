@@ -172,7 +172,12 @@ function evaluateRateLimitHeadroom(limits, now) {
   const rpmLimit = limits?.rpm?.limit > 0 ? limits.rpm.limit : 0;
   const rpmRemaining = rpmFresh ? Math.max(0, limits.rpm.remaining) : undefined;
   const tpmLimit = limits?.tpm?.limit > 0 ? limits.tpm.limit : 0;
-  const tpmRemaining = tpmFresh ? Math.max(0, limits.tpm.remaining) : undefined;
+  const elapsedSec = limits?.at > 0 ? Math.max(0, (now - limits.at) / 1000) : 0;
+  // Mistral's TPM bucket refills continuously over 60s; estimate refill conservatively (80% rate)
+  // so an account that paused near the TPM ceiling resumes in ~6-10s instead of sitting idle for 60s.
+  const tpmRemaining = tpmFresh
+    ? Math.min(tpmLimit, Math.max(0, limits.tpm.remaining) + elapsedSec * (tpmLimit / 60) * 0.8)
+    : undefined;
 
   const rpmStop = rpmLimit > 0 ? Math.max(4, Math.ceil(rpmLimit * 0.06)) : 0;
   const tpmStop = tpmLimit > 0 ? Math.max(40_000, Math.ceil(tpmLimit * 0.08)) : 0;
