@@ -1103,4 +1103,91 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
       srv.close();
     }
   });
+
+  it("prioritizes filling MAX plan concurrency safely up to RPM/TPM headroom and yields before 429", () => {
+    const { store, pool } = setupPool();
+    store.updateSettings({ routingStrategy: "least_busy", maxConcurrentPerAccount: 20 });
+
+    const indA = store.createAccount({ name: "IndA", apiKey: "k-ind-a", priority: 100 });
+    const indB = store.createAccount({ name: "IndB", apiKey: "k-ind-b", priority: 100 });
+    const maxAcc = store.createAccount({ name: "Max1", apiKey: "k-max-1", priority: 100 });
+
+    const futureMonth = new Date(Date.now() + 20 * 24 * 3600 * 1000).toISOString();
+    store.updateAccountBudget(indA.id, {
+      at: Date.now(),
+      plan: "INDIVIDUAL",
+      vibe: { percent: 10, used: 30, total: 300, currency: "USD", resetAt: futureMonth },
+      apiMeter: { percent: 0, used: 0, total: 30, currency: "USD", resetAt: futureMonth },
+    });
+    store.updateAccountBudget(indB.id, {
+      at: Date.now(),
+      plan: "INDIVIDUAL",
+      vibe: { percent: 10, used: 30, total: 300, currency: "USD", resetAt: futureMonth },
+      apiMeter: { percent: 0, used: 0, total: 30, currency: "USD", resetAt: futureMonth },
+    });
+    store.updateAccountBudget(maxAcc.id, {
+      at: Date.now(),
+      plan: "MAX",
+      vibe: { percent: 20, used: 300, total: 1499.8, currency: "USD", resetAt: futureMonth },
+      apiMeter: { percent: 40, used: 30, total: 74.99, currency: "USD", resetAt: futureMonth },
+    });
+
+    // Fresh Mistral limits: 120 RPM / 750K TPM with ample headroom
+    pool.captureLimits(maxAcc.id, {
+      "x-ratelimit-limit-req-minute": "120",
+      "x-ratelimit-remaining-req-minute": "90",
+      "x-ratelimit-limit-tokens-minute": "750000",
+      "x-ratelimit-remaining-tokens-minute": "550000",
+    });
+
+    // Even when MAX already has 7 inFlight and INDIVIDUAL accounts have 0, MAX stays #1 in least_busy
+    for (let i = 0; i < 7; i += 1) pool.acquireAccount(maxAcc.id);
+    assert.equal(pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" }).candidates[0].account.id, maxAcc.id);
+
+    // Once MAX reaches its safe RPM-derived fast cap (floor(120/11) = 10), overflow spills to idle INDIVIDUAL accounts
+    for (let i = 0; i < 3; i += 1) pool.acquireAccount(maxAcc.id);
+    assert.equal(pool.getAccountInFlight(maxAcc.id), 10);
+    assert.notEqual(pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" }).candidates[0].account.id, maxAcc.id);
+
+    // Release back down to 2 inFlight, then drop RPM remaining to 14 (<= 15 reserve): MAX stops fast-lane boosting
+    for (let i = 0; i < 8; i += 1) pool.releaseAccount(maxAcc.id);
+    pool.captureLimits(maxAcc.id, {
+      "x-ratelimit-limit-req-minute": "120",
+      "x-ratelimit-remaining-req-minute": "14",
+      "x-ratelimit-limit-tokens-minute": "750000",
+      "x-ratelimit-remaining-tokens-minute": "500000",
+    });
+    assert.notEqual(pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" }).candidates[0].account.id, maxAcc.id);
+
+    // When RPM remaining drops into near-limit zone (<= 8), even pinned sticky sessions temporarily spill to avoid 429
+    pool.pinSession("sess-max-sticky", maxAcc.id);
+    pool.captureLimits(maxAcc.id, {
+      "x-ratelimit-limit-req-minute": "120",
+      "x-ratelimit-remaining-req-minute": "6",
+      "x-ratelimit-limit-tokens-minute": "750000",
+      "x-ratelimit-remaining-tokens-minute": "500000",
+    });
+    assert.notEqual(
+      pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017", sessionId: "sess-max-sticky" }).candidates[0].account.id,
+      maxAcc.id,
+    );
+
+    // After crossing the wall-clock minute boundary (stale previous-minute limits), MAX immediately resumes fast-lane
+    const prevMinuteTs = Math.floor(Date.now() / 60_000) * 60_000 - 2_000;
+    pool.applyRemoteRateLimits(maxAcc.id, null);
+    pool.applyRemoteRateLimits(maxAcc.id, {
+      rpm: { limit: 120, remaining: 6 },
+      tpm: { limit: 750_000, remaining: 500_000 },
+      retryUntil: 0,
+      status: 200,
+      at: prevMinuteTs,
+    });
+    assert.equal(pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" }).candidates[0].account.id, maxAcc.id);
+
+    // If MAX hits a transient failure, it loses fast-lane priority and is demoted behind healthy accounts
+    pool.recordAccountFailure(maxAcc.id, { status: 502, bodyText: "bad gateway" });
+    assert.notEqual(pool.selectCandidates({ modelId: "deepseek-v4-1-flash-1017" }).candidates[0].account.id, maxAcc.id);
+
+    for (let i = 0; i < 2; i += 1) pool.releaseAccount(maxAcc.id);
+  });
 });

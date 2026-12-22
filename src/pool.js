@@ -10,6 +10,8 @@ const SESSION_AFFINITY_MAX = 10_000;
 const PRUNE_INTERVAL_MS = 2 * 60 * 1000;
 const PRUNE_DRAIN_DELAY_MS = 250;
 const LIMIT_REPORT_THROTTLE_MS = 2_000;
+const LIMIT_REPORT_URGENT_MS = 250;
+const MAX_PLAN_DEFAULT_FAST_CAP = 10;
 const TRANSIENT_STREAK_WINDOW_MS = 60_000;
 const TRANSIENT_COOLDOWN_MS = 30_000;
 const BUCKET_402_COOLDOWN_MS = 60 * 60 * 1000;
@@ -131,6 +133,69 @@ function effectiveMeterPercent(meter) {
     }
   }
   return maxPct;
+}
+
+function isMaxPlanAccount(acc) {
+  return String(acc?.plan || "").trim().toUpperCase() === "MAX" && (Number(acc?.priority) || 100) <= 100;
+}
+
+function isRpmLimitFresh(limits, now) {
+  const rpm = limits?.rpm;
+  if (!rpm || !(rpm.limit > 0) || rpm.remaining === undefined) return false;
+  if (Number.isFinite(rpm.resetAt)) return rpm.resetAt > now;
+  if (!(limits.at > 0) || now - limits.at > 60_000) return false;
+  // Mistral's minute RPM bucket resets on the wall-clock minute boundary without a reset header.
+  return Math.floor(limits.at / 60_000) === Math.floor(now / 60_000);
+}
+
+function isTpmLimitFresh(limits, now) {
+  const tpm = limits?.tpm;
+  if (!tpm || !(tpm.limit > 0) || tpm.remaining === undefined) return false;
+  if (Number.isFinite(tpm.resetAt) && tpm.resetAt <= now) return false;
+  return limits.at > 0 && now - limits.at <= 60_000;
+}
+
+function isLowHeadroomLimits(limits) {
+  if (!limits) return false;
+  if (limits.rpm?.limit > 0 && limits.rpm.remaining !== undefined) {
+    if (limits.rpm.remaining <= Math.max(12, Math.ceil(limits.rpm.limit * 0.25))) return true;
+  }
+  if (limits.tpm?.limit > 0 && limits.tpm.remaining !== undefined) {
+    if (limits.tpm.remaining <= Math.max(120_000, Math.ceil(limits.tpm.limit * 0.25))) return true;
+  }
+  return false;
+}
+
+function evaluateRateLimitHeadroom(limits, now) {
+  const rpmFresh = isRpmLimitFresh(limits, now);
+  const tpmFresh = isTpmLimitFresh(limits, now);
+  const rpmLimit = limits?.rpm?.limit > 0 ? limits.rpm.limit : 0;
+  const rpmRemaining = rpmFresh ? Math.max(0, limits.rpm.remaining) : undefined;
+  const tpmLimit = limits?.tpm?.limit > 0 ? limits.tpm.limit : 0;
+  const tpmRemaining = tpmFresh ? Math.max(0, limits.tpm.remaining) : undefined;
+
+  const rpmStop = rpmLimit > 0 ? Math.max(4, Math.ceil(rpmLimit * 0.06)) : 0;
+  const tpmStop = tpmLimit > 0 ? Math.max(40_000, Math.ceil(tpmLimit * 0.08)) : 0;
+  const nearLimit =
+    (rpmFresh && rpmRemaining <= rpmStop) ||
+    (tpmFresh && tpmRemaining <= tpmStop);
+
+  const rpmBoostReserve = rpmLimit > 0 ? Math.max(8, Math.ceil(rpmLimit * 0.12)) : 0;
+  const tpmBoostReserve = tpmLimit > 0 ? Math.max(80_000, Math.ceil(tpmLimit * 0.15)) : 0;
+  const hasBoostHeadroom =
+    !nearLimit &&
+    (!rpmFresh || rpmRemaining > rpmBoostReserve) &&
+    (!tpmFresh || tpmRemaining > tpmBoostReserve);
+
+  return {
+    rpmFresh,
+    tpmFresh,
+    rpmLimit,
+    rpmRemaining,
+    rpmBoostReserve,
+    nearLimit,
+    hasBoostHeadroom,
+  };
 }
 
 export function meterOf(budget) {
@@ -421,7 +486,8 @@ export class AccountPool {
     if (this.clusterBridge?.onRateLimits) {
       const now = next.at;
       const lastReported = this.lastLimitReportAt.get(accountId) || 0;
-      if (status === 429 || exhaustedReset > now || now - lastReported >= LIMIT_REPORT_THROTTLE_MS) {
+      const throttleMs = isLowHeadroomLimits(next) ? LIMIT_REPORT_URGENT_MS : LIMIT_REPORT_THROTTLE_MS;
+      if (status === 429 || exhaustedReset > now || now - lastReported >= throttleMs) {
         this.lastLimitReportAt.set(accountId, now);
         this.clusterBridge.onRateLimits(accountId, next);
       }
@@ -738,6 +804,32 @@ export class AccountPool {
     const isOverCap = (acc) => softCap > 0 && inFlightOf(acc) >= softCap;
     const usagePctOf = (entry) => usagePctFor(entry.account, entry.primaryBucket);
     const penaltyOf = (acc) => this.#recentTransientPenalty(acc.id, now);
+    const headroomCache = new Map();
+    const headroomOf = (acc) => {
+      let cached = headroomCache.get(acc.id);
+      if (!cached) {
+        cached = evaluateRateLimitHeadroom(this.limitsByAccount.get(acc.id), now);
+        headroomCache.set(acc.id, cached);
+      }
+      return cached;
+    };
+    // Scheduling tier:
+    //  -1 = MAX plan fast-lane (prioritize filling MAX budget up to its safe RPM/TPM & concurrency ceiling)
+    //   0 = normal healthy account (or MAX already at its fast-lane target)
+    //   1 = near official RPM/TPM ceiling (temporarily yield to fresh siblings to avoid 429)
+    const tierOf = (acc) => {
+      const hr = headroomOf(acc);
+      if (hr.nearLimit) return 1;
+      if (isMaxPlanAccount(acc) && penaltyOf(acc) === 0 && hr.hasBoostHeadroom) {
+        const rpmDerivedCap = hr.rpmLimit > 0 ? Math.max(4, Math.floor(hr.rpmLimit / 11)) : MAX_PLAN_DEFAULT_FAST_CAP;
+        let fastCap = softCap > 0 ? Math.min(softCap, rpmDerivedCap) : rpmDerivedCap;
+        if (hr.rpmFresh) {
+          fastCap = Math.min(fastCap, Math.max(0, hr.rpmRemaining - hr.rpmBoostReserve));
+        }
+        if (inFlightOf(acc) < fastCap) return -1;
+      }
+      return 0;
+    };
 
     const buildRotatedRank = (group) => {
       const copy = [...group];
@@ -754,6 +846,7 @@ export class AccountPool {
       return rotated.sort(
         (a, b) =>
           penaltyOf(a.account) - penaltyOf(b.account) ||
+          tierOf(a.account) - tierOf(b.account) ||
           inFlightOf(a.account) - inFlightOf(b.account) ||
           a.account.priority - b.account.priority ||
           (rank.get(a.account.id) ?? 0) - (rank.get(b.account.id) ?? 0) ||
@@ -768,23 +861,29 @@ export class AccountPool {
       }
       const { rotated, rank } = buildRotatedRank(group);
       if (settings.routingStrategy === "round_robin") {
-        return rotated.sort((a, b) => penaltyOf(a.account) - penaltyOf(b.account));
+        return rotated.sort(
+          (a, b) =>
+            penaltyOf(a.account) - penaltyOf(b.account) ||
+            tierOf(a.account) - tierOf(b.account),
+        );
       }
       if (settings.routingStrategy === "lowest_usage") {
         return rotated.sort(
           (a, b) =>
             penaltyOf(a.account) - penaltyOf(b.account) ||
+            tierOf(a.account) - tierOf(b.account) ||
             usagePctOf(a) - usagePctOf(b) ||
             a.account.priority - b.account.priority ||
             inFlightOf(a.account) - inFlightOf(b.account) ||
             (rank.get(a.account.id) ?? 0) - (rank.get(b.account.id) ?? 0),
         );
       }
-      // smart: demote recently-failing poison-pill accounts, respect priority, spread across
-      // idle accounts via inFlight, then prefer lower usage and break ties with per-worker rr rank.
+      // smart: demote recently-failing poison-pill accounts, honor MAX fast-lane & near-limit guard,
+      // respect priority, spread across idle accounts via inFlight, then prefer lower usage.
       return rotated.sort(
         (a, b) =>
           penaltyOf(a.account) - penaltyOf(b.account) ||
+          tierOf(a.account) - tierOf(b.account) ||
           a.account.priority - b.account.priority ||
           inFlightOf(a.account) - inFlightOf(b.account) ||
           usagePctOf(a) - usagePctOf(b) ||
@@ -848,15 +947,23 @@ export class AccountPool {
         const pinnedEntry = preferred[idx];
         const pinnedInFlight = inFlightOf(pinnedEntry.account);
         const pinnedHasPenalty = penaltyOf(pinnedEntry.account) > 0;
+        const pinnedNearLimit = headroomOf(pinnedEntry.account).nearLimit;
         const hasCleanAlternative = preferred.some(
           (entry) => entry.account.id !== pinnedId && penaltyOf(entry.account) === 0,
+        );
+        const hasFreshAlternative = preferred.some(
+          (entry) => entry.account.id !== pinnedId && !headroomOf(entry.account).nearLimit,
         );
         const hasLessBusyAlternative = preferred.some(
           (entry) => entry.account.id !== pinnedId && inFlightOf(entry.account) < pinnedInFlight,
         );
-        // Keep sticky session pinned for cache hits unless the pinned account recently failed
-        // or hit its soft concurrency cap while a healthier / less-busy alternative exists.
-        if (!(pinnedHasPenalty && hasCleanAlternative) && (!isOverCap(pinnedEntry.account) || !hasLessBusyAlternative)) {
+        // Keep sticky session pinned for cache hits unless the pinned account recently failed,
+        // is dangerously close to official RPM/TPM exhaustion, or hit its soft concurrency cap.
+        if (
+          !(pinnedHasPenalty && hasCleanAlternative) &&
+          !(pinnedNearLimit && hasFreshAlternative) &&
+          (!isOverCap(pinnedEntry.account) || !hasLessBusyAlternative)
+        ) {
           preferred.splice(idx, 1);
           preferred.unshift(pinnedEntry);
         }
