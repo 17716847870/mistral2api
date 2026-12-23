@@ -203,6 +203,17 @@ function evaluateRateLimitHeadroom(limits, now) {
   };
 }
 
+function inferMeterWeekCap(meter, weekWindow) {
+  if (weekWindow && typeof weekWindow.total === "number" && Number.isFinite(weekWindow.total) && weekWindow.total > 0) {
+    return weekWindow.total;
+  }
+  if (meter && typeof meter.total === "number" && Number.isFinite(meter.total) && meter.total > 0) {
+    // Mistral enforces a 1/3 monthly weekly cap on Vibe plans ($299.80 -> $100/wk, $1499.80 -> $500/wk).
+    return meter.total >= 30 ? Math.round(meter.total / 3) : meter.total / 3;
+  }
+  return 0;
+}
+
 export function meterOf(budget) {
   if (!budget || typeof budget !== "object") return null;
   const percent = typeof budget.usage_percentage === "number" ? budget.usage_percentage : undefined;
@@ -1401,6 +1412,20 @@ export class AccountPool {
 
     const settings = this.store.getSettings();
     const bucketOrder = this.#bucketOrderFor(settings);
+    const includeVibe = bucketOrder.includes("vibe");
+    const includeApi = bucketOrder.includes("api");
+
+    let hasWeeklyBudgetData = false;
+    let vibeWeekCappedRemaining = 0;
+    let vibeWeekCappedTotal = 0;
+    let vibeWeekCappedAccounts = 0;
+    let vibeUnrestrictedRemaining = 0;
+    let vibeUnrestrictedAccounts = 0;
+    let lockedByWeekCap = 0;
+    let apiRemaining = 0;
+    let soonestWeekResetMs = 0;
+    let soonestWeekResetAt = null;
+
     for (const acc of accounts) {
       const limits = this.limitsByAccount.get(acc.id);
       const blockedUntil = Math.max(acc.cooldownUntil || 0, this.#exhaustedResetAt(limits));
@@ -1434,15 +1459,54 @@ export class AccountPool {
         vibeUsed += acc.vibe.used;
         vibeTotal += acc.vibe.total;
         if (acc.vibe.currency) currency = acc.vibe.currency;
+        if (includeVibe) {
+          hasWeeklyBudgetData = true;
+          const monthRem = Math.max(0, acc.vibe.total - acc.vibe.used);
+          const weekWin = Array.isArray(acc.vibe.windows)
+            ? acc.vibe.windows.find((w) => w && w.name === "week" && typeof w.percent === "number")
+            : null;
+          if (weekWin) {
+            vibeWeekCappedAccounts += 1;
+            const weekCap = inferMeterWeekCap(acc.vibe, weekWin);
+            const weekPct = Math.max(0, Math.min(100, weekWin.percent));
+            const weekUsed =
+              typeof weekWin.used === "number" && Number.isFinite(weekWin.used)
+                ? weekWin.used
+                : (weekPct / 100) * weekCap;
+            const weekRem = vibeSnapshotExhausted ? 0 : Math.max(0, weekCap - weekUsed);
+            const usable = vibeSnapshotExhausted ? 0 : Math.min(monthRem, weekRem);
+            vibeWeekCappedRemaining += usable;
+            vibeWeekCappedTotal += Math.min(monthRem + weekUsed, weekCap);
+            lockedByWeekCap += Math.max(0, monthRem - usable);
+            if (typeof weekWin.resetAt === "string") {
+              const resetMs = Date.parse(weekWin.resetAt);
+              if (Number.isFinite(resetMs) && resetMs > now && (soonestWeekResetMs === 0 || resetMs < soonestWeekResetMs)) {
+                soonestWeekResetMs = resetMs;
+                soonestWeekResetAt = weekWin.resetAt;
+              }
+            }
+          } else if (!vibeSnapshotExhausted && monthRem > 0) {
+            vibeUnrestrictedAccounts += 1;
+            vibeUnrestrictedRemaining += monthRem;
+          }
+        }
       }
       if (acc.apiMeter && typeof acc.apiMeter.used === "number" && typeof acc.apiMeter.total === "number") {
         apiUsed += acc.apiMeter.used;
         apiTotal += acc.apiMeter.total;
+        if (includeApi) {
+          hasWeeklyBudgetData = true;
+          if (!apiSnapshotExhausted) {
+            apiRemaining += Math.max(0, acc.apiMeter.total - acc.apiMeter.used);
+          }
+        }
       }
     }
 
     const combinedUsed = vibeUsed + apiUsed;
     const combinedTotal = vibeTotal + apiTotal;
+    const vibeUsableWeekly = vibeWeekCappedRemaining + vibeUnrestrictedRemaining;
+    const weeklyUsableTotal = vibeUsableWeekly + apiRemaining;
 
     return {
       accounts,
@@ -1462,6 +1526,20 @@ export class AccountPool {
           combinedTotal > 0
             ? { used: combinedUsed, total: combinedTotal, percent: (combinedUsed / combinedTotal) * 100 }
             : null,
+        weekly: hasWeeklyBudgetData
+          ? {
+              usableTotal: weeklyUsableTotal,
+              vibeUsable: vibeUsableWeekly,
+              vibeWeekCappedRemaining,
+              vibeWeekCappedTotal,
+              vibeWeekCappedAccounts,
+              vibeUnrestrictedRemaining,
+              vibeUnrestrictedAccounts,
+              apiRemaining,
+              lockedByWeekCap,
+              soonestWeekResetAt,
+            }
+          : null,
       },
     };
   }

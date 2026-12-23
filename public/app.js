@@ -624,6 +624,40 @@ function renderOverview() {
   if (aggVibe) budgetParts.push(`Vibe ${formatMoney(aggVibe.used, aggCur)}/${formatMoney(aggVibe.total, aggCur)}`);
   if (aggApi) budgetParts.push(`Studio ${formatMoney(aggApi.used, aggCur)}/${formatMoney(aggApi.total, aggCur)}`);
 
+  const aggWeekly = agg.weekly || null;
+  const weeklyDetailParts = [];
+  if (aggWeekly) {
+    if (aggWeekly.vibeWeekCappedAccounts > 0) {
+      weeklyDetailParts.push(
+        `周限号 ${formatMoney(aggWeekly.vibeWeekCappedRemaining, aggCur)}/${formatMoney(aggWeekly.vibeWeekCappedTotal, aggCur)}（${aggWeekly.vibeWeekCappedAccounts}号）`,
+      );
+    }
+    if (aggWeekly.vibeUnrestrictedRemaining > 0) {
+      weeklyDetailParts.push(
+        `不限周 ${formatMoney(aggWeekly.vibeUnrestrictedRemaining, aggCur)}（${aggWeekly.vibeUnrestrictedAccounts}号）`,
+      );
+    }
+    if (aggWeekly.apiRemaining > 0) {
+      weeklyDetailParts.push(`Studio ${formatMoney(aggWeekly.apiRemaining, aggCur)}`);
+    }
+  }
+  const weeklyFooterParts = [];
+  if (aggWeekly && aggWeekly.lockedByWeekCap > 0) {
+    weeklyFooterParts.push(`周上限锁定 ${formatMoney(aggWeekly.lockedByWeekCap, aggCur)}`);
+  }
+  if (aggWeekly && typeof aggWeekly.soonestWeekResetAt === "string") {
+    const resetMs = Date.parse(aggWeekly.soonestWeekResetAt);
+    if (Number.isFinite(resetMs)) {
+      const resetStr = new Date(resetMs).toLocaleString("zh-CN", {
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      weeklyFooterParts.push(`最早 ${resetStr} 重置`);
+    }
+  }
+
   grid.append(
     el(
       "div",
@@ -647,6 +681,27 @@ function renderOverview() {
         aggCombined ? `${formatMoney(aggCombined.used, aggCur)} / ${formatMoney(aggCombined.total, aggCur)}` : "点击刷新额度读取",
       ),
       budgetParts.length > 0 ? el("span", { className: "stat-breakdown" }, budgetParts.join(" · ")) : null,
+    ),
+    el(
+      "div",
+      {
+        className: "stat-tile stat-tile-weekly",
+        title: aggWeekly
+          ? `未来一周立即可用剩余：${formatMoney(aggWeekly.usableTotal, aggCur)}${weeklyFooterParts.length > 0 ? `（${weeklyFooterParts.join("，")}）` : ""}`
+          : "点击刷新额度读取",
+      },
+      el("span", { className: "stat-label" }, "未来一周可用额度"),
+      el(
+        "span",
+        { className: "stat-value stat-value-accent" },
+        aggWeekly ? formatMoney(aggWeekly.usableTotal, aggCur) : "—",
+      ),
+      el(
+        "span",
+        { className: "hint" },
+        aggWeekly ? weeklyDetailParts.join(" · ") || "当前本周可用额度已耗尽" : "点击刷新额度读取",
+      ),
+      weeklyFooterParts.length > 0 ? el("span", { className: "stat-breakdown" }, weeklyFooterParts.join(" · ")) : null,
     ),
     el(
       "div",

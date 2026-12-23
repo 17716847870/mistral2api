@@ -1210,4 +1210,75 @@ describe("AccountPool scheduling, dual-bucket fallback, and failure handling", (
 
     for (let i = 0; i < 2; i += 1) pool.releaseAccount(maxAcc.id);
   });
+
+  it("computes accurate weekly usable quota across MAX, weekly-capped Pro, unrestricted Pro, and exhausted accounts", () => {
+    const { store, pool } = setupPool();
+    const futureMonth = new Date(Date.now() + 20 * 24 * 3600 * 1000).toISOString();
+    const soonWeek = new Date(Date.now() + 3 * 24 * 3600 * 1000).toISOString();
+    const laterWeek = new Date(Date.now() + 6 * 24 * 3600 * 1000).toISOString();
+
+    const maxAcc = store.createAccount({ name: "Max1", apiKey: "k-max" });
+    const newPro = store.createAccount({ name: "NewPro", apiKey: "k-newpro" });
+    const oldPro = store.createAccount({ name: "OldPro", apiKey: "k-oldpro" });
+    const exhaustedPro = store.createAccount({ name: "ExhaustedPro", apiKey: "k-exh" });
+
+    // MAX: $1499.80 monthly ($472.53 used -> $1027.27 month rem), $500/wk (34.5% used -> $327.50 week rem), $45 Studio rem
+    store.updateAccountBudget(maxAcc.id, {
+      at: Date.now(),
+      plan: "MAX",
+      vibe: {
+        percent: (472.53 / 1499.8) * 100,
+        used: 472.53,
+        total: 1499.8,
+        currency: "USD",
+        resetAt: futureMonth,
+        windows: [{ name: "week", percent: 34.5, resetAt: soonWeek }],
+      },
+      apiMeter: { percent: 40, used: 29.99, total: 74.99, currency: "USD", resetAt: futureMonth },
+    });
+
+    // New Pro: $299.80 monthly ($85 used -> $214.80 month rem), $100/wk (85% used -> $15 week rem), $14.99 Studio rem
+    store.updateAccountBudget(newPro.id, {
+      at: Date.now(),
+      plan: "INDIVIDUAL",
+      vibe: {
+        percent: (85 / 299.8) * 100,
+        used: 85,
+        total: 299.8,
+        currency: "USD",
+        resetAt: futureMonth,
+        windows: [{ name: "week", percent: 85, resetAt: laterWeek }],
+      },
+      apiMeter: { percent: 0, used: 0, total: 14.99, currency: "USD", resetAt: futureMonth },
+    });
+
+    // Old Pro (unrestricted): $300 monthly ($200 used -> $100 rem), Studio exhausted
+    store.updateAccountBudget(oldPro.id, {
+      at: Date.now(),
+      plan: "INDIVIDUAL",
+      vibe: { percent: 66.6667, used: 200, total: 300, currency: "USD", resetAt: futureMonth },
+      apiMeter: { percent: 100, used: 30, total: 30, currency: "USD", resetAt: futureMonth },
+    });
+
+    // Exhausted Pro at 99.95% ($0.15 dust) must contribute $0 to usable weekly quota
+    store.updateAccountBudget(exhaustedPro.id, {
+      at: Date.now(),
+      plan: "INDIVIDUAL",
+      vibe: { percent: 99.95, used: 299.85, total: 300, currency: "USD", resetAt: futureMonth },
+      apiMeter: { percent: 100, used: 30, total: 30, currency: "USD", resetAt: futureMonth },
+    });
+
+    const summary = pool.getPoolSummary();
+    const w = summary.aggregatedBudget.weekly;
+    assert.ok(w);
+    assert.equal(w.vibeWeekCappedAccounts, 2);
+    assert.equal(w.vibeUnrestrictedAccounts, 1);
+    assert.ok(Math.abs(w.vibeWeekCappedTotal - 600) < 0.01);
+    assert.ok(Math.abs(w.vibeWeekCappedRemaining - (327.5 + 15)) < 0.05);
+    assert.ok(Math.abs(w.vibeUnrestrictedRemaining - 100) < 0.01);
+    assert.ok(Math.abs(w.apiRemaining - (45 + 14.99)) < 0.05);
+    assert.ok(Math.abs(w.usableTotal - (327.5 + 15 + 100 + 45 + 14.99)) < 0.05);
+    assert.ok(Math.abs(w.lockedByWeekCap - ((1027.27 - 327.5) + (214.8 - 15))) < 0.05);
+    assert.equal(w.soonestWeekResetAt, soonWeek);
+  });
 });

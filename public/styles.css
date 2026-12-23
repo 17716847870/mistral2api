@@ -327,7 +327,7 @@ h3 {
 /* Stat Grid */
 .stat-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr));
   gap: 0.875rem;
 }
 
@@ -339,7 +339,16 @@ h3 {
   display: flex;
   flex-direction: column;
   gap: 0.25rem;
+  min-inline-size: 0;
   box-shadow: var(--shadow);
+}
+
+.stat-tile-weekly {
+  border-color: color-mix(in srgb, var(--success) 38%, var(--border));
+}
+
+.stat-value-accent {
+  color: var(--success);
 }
 
 .stat-label {
